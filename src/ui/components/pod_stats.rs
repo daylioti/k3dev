@@ -19,14 +19,6 @@ use crate::ui::theme::Theme;
 
 // === Resource Display Constants ===
 
-/// Threshold above which we consider memory "unlimited" (8GB)
-/// When no K8s limit is set, Docker reports host's total RAM
-const MEMORY_UNLIMITED_THRESHOLD_MB: f64 = 8192.0;
-
-/// Threshold above which we consider CPU "unlimited" (32 cores = 32000m)
-/// When no K8s limit is set, cgroups reports "max" which we convert to 0
-const CPU_UNLIMITED_THRESHOLD_MILLICORES: f64 = 32000.0;
-
 /// Maximum displayable CPU in millicores (64 cores) - sanity cap
 const CPU_MAX_DISPLAY_MILLICORES: f64 = 64000.0;
 
@@ -115,16 +107,15 @@ impl PodStat {
         }
     }
 
-    /// Check if pod has a meaningful memory limit set
-    /// Returns false if limit is very high (likely host RAM = no K8s limit)
+    /// Check if pod has a memory limit set (the stats collectors report
+    /// "no limit" as 0)
     pub fn has_memory_limit(&self) -> bool {
-        self.memory_limit_mb > 0.0 && self.memory_limit_mb < MEMORY_UNLIMITED_THRESHOLD_MB
+        self.memory_limit_mb > 0.0
     }
 
-    /// Check if pod has a meaningful CPU limit set
+    /// Check if pod has a CPU limit set (0 = no limit)
     pub fn has_cpu_limit(&self) -> bool {
         self.cpu_limit_millicores > 0.0
-            && self.cpu_limit_millicores < CPU_UNLIMITED_THRESHOLD_MILLICORES
     }
 
     /// Get CPU usage as percentage of limit (if limit exists)
@@ -968,6 +959,41 @@ fn format_elapsed(duration: chrono::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running_pod(cpu_limit_millicores: f64, memory_limit_mb: f64) -> PodStat {
+        PodStat {
+            name: "p".into(),
+            namespace: "n".into(),
+            state: PodState::Running,
+            cpu_percent: 0.0,
+            cpu_limit_millicores,
+            memory_used_mb: 0.0,
+            memory_limit_mb,
+            arch_mismatch: false,
+        }
+    }
+
+    #[test]
+    fn test_large_limits_are_still_limits() {
+        // cgroups report "no limit" as 0, so any positive limit is a real one.
+        let pod = running_pod(48_000.0, 16_384.0);
+        assert!(pod.has_cpu_limit());
+        assert!(pod.has_memory_limit());
+    }
+
+    #[test]
+    fn test_no_limits() {
+        let pod = running_pod(0.0, 0.0);
+        assert!(!pod.has_cpu_limit());
+        assert!(!pod.has_memory_limit());
+    }
+
+    #[test]
+    fn test_cpu_percent_of_limit() {
+        let mut pod = running_pod(500.0, 0.0);
+        pod.cpu_percent = 25.0; // 250m
+        assert!((pod.cpu_percent_of_limit() - 50.0).abs() < 0.01);
+    }
 
     #[test]
     fn test_format_bytes_progress_same_unit() {

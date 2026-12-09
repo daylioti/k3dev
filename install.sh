@@ -50,6 +50,29 @@ is_musl() {
     return 1
 }
 
+# The glibc builds include the desktop app and link these libraries, so they
+# do not start without them (even for the terminal UI). Headless machines
+# usually lack them; the static musl build has the TUI and CLI only.
+has_desktop_libs() {
+    local lib libs
+    if command -v ldconfig >/dev/null 2>&1; then
+        libs=$(ldconfig -p 2>/dev/null)
+    elif [ -x /sbin/ldconfig ]; then
+        libs=$(/sbin/ldconfig -p 2>/dev/null)
+    else
+        return 0
+    fi
+    for lib in libxcb.so.1 libxkbcommon.so.0 libxkbcommon-x11.so.0 libfreetype.so.6; do
+        grep -q "$lib" <<<"$libs" || return 1
+    done
+    return 0
+}
+
+# A display to open the desktop app on
+has_graphical_session() {
+    [[ "$(detect_os)" == "macos" ]] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]
+}
+
 # Get latest release version
 get_latest_version() {
     local version
@@ -72,6 +95,10 @@ install() {
     if [[ "$os" == "linux" ]] && is_musl; then
         variant="-musl"
         info "Detected musl libc"
+    elif [[ "$os" == "linux" ]] && ! has_desktop_libs; then
+        variant="-musl"
+        warn "Desktop app libraries not found: installing the static build (terminal UI only)."
+        warn "For the desktop app, install them (Debian/Ubuntu: libxkbcommon-x11-0 libfreetype6) and re-run."
     fi
 
     artifact="${BINARY_NAME}-${os}-${arch}${variant}"
@@ -135,7 +162,13 @@ install() {
     fi
 
     echo ""
-    info "Run 'k3dev --help' to get started"
+    if [ -z "$variant" ] && has_graphical_session && [ -z "${K3DEV_NO_LAUNCHER:-}" ]; then
+        info "Adding k3dev to the application launcher..."
+        "${INSTALL_DIR}/${BINARY_NAME}" desktop --install || warn "Could not add the launcher entry"
+        echo ""
+    fi
+    info "Run 'k3dev' in a terminal for the TUI, or 'k3dev desktop' for the desktop app"
+    info "Run 'k3dev --help' for the headless commands"
 }
 
 # Main

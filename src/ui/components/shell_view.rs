@@ -8,6 +8,12 @@ use ratatui::{
     widgets::Paragraph,
     Frame,
 };
+use std::num::NonZeroU16;
+
+/// vt100 sizes are non-zero: an empty area still gets one row or column
+fn non_zero(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
 
 /// Connection state for the shell view
 enum ShellState {
@@ -26,7 +32,7 @@ pub struct ShellView {
 impl ShellView {
     pub fn new(rows: u16, cols: u16) -> Self {
         Self {
-            parser: vt100::Parser::new(rows.max(1), cols.max(1), 0),
+            parser: vt100::Parser::new(non_zero(rows), non_zero(cols), 0),
             state: ShellState::Connecting,
         }
     }
@@ -38,7 +44,9 @@ impl ShellView {
 
     /// Resize the VT100 parser screen
     pub fn set_size(&mut self, rows: u16, cols: u16) {
-        self.parser.screen_mut().set_size(rows.max(1), cols.max(1));
+        self.parser
+            .screen_mut()
+            .set_size(non_zero(rows), non_zero(cols));
     }
 
     pub fn set_connected(&mut self) {
@@ -92,6 +100,7 @@ impl ShellView {
     fn render_terminal(&self, frame: &mut Frame, area: Rect) {
         let screen = self.parser.screen();
         let (screen_rows, screen_cols) = screen.size();
+        let (screen_rows, screen_cols) = (screen_rows.get(), screen_cols.get());
         let cursor_pos = screen.cursor_position();
 
         let render_rows = screen_rows.min(area.height);

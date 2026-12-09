@@ -4,6 +4,7 @@
 //! Outputs JSON to stdout. Zero external dependencies (std only).
 //!
 //! Usage: k3dev-agent [cgroup-root]
+//!        k3dev-agent --watch SECS [cgroup-root]
 //!        k3dev-agent --version
 //!
 //! `cgroup-root` is the relative name of the kubelet `--cgroup-root` for this
@@ -12,16 +13,24 @@
 //! creates a `kubepods` directory underneath its cgroup root, so the walkers
 //! descend through any `kubepods*` directory they encounter.
 //!
+//! `--watch` keeps running and prints one sample a line every SECS seconds,
+//! so a host that wants a steady stream starts one exec instead of one per
+//! sample. It asks Docker for container names only when a container it hasn't
+//! seen listed shows up, and exits when its stdin reaches EOF: Docker closes
+//! an exec's stdin once the client that started it disconnects, so it can't
+//! outlive its reader.
+//!
 //! `--version` prints `k3dev-agent {VERSION}` so the host side can detect an
 //! outdated agent baked into a prebuilt image and reinstall a fresh one.
 //!
 //! Output format:
-//! {"ts":<usec>,"containers":[{"id":"...","pod":"...","ns":"...","cpu":<usec>,"cq":<quota>,"cp":<period>,"mem":<bytes>,"ml":<bytes>},...]}
+//! {"ts":<usec>,"containers":[{"id":"...","pod":"...","ns":"...","cpu":<usec>,"cq":<quota>,"cp":<period>,"mem":<bytes>,"mif":<bytes>,"ml":<bytes>},...]}
 //!
 //! Fields: ts=timestamp_usec, cpu=usage_usec, cq=cpu_quota(-1=no limit),
-//!         cp=cpu_period, mem=memory_current, ml=memory_max(-1=no limit)
+//!         cp=cpu_period, mem=memory_current, mif=inactive_file (page cache
+//!         the kernel can reclaim), ml=memory_max(-1=no limit)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
@@ -30,43 +39,94 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Agent protocol version. Bump whenever the CLI contract or output format
 /// changes so the host can replace an older agent shipped in a prebuilt image.
-const VERSION: &str = "2";
+const VERSION: &str = "4";
 
 /// Default kubelet cgroup root, used when no argument is given (single-cluster
 /// setups and older callers that predate the per-cluster cgroup root).
 const DEFAULT_CGROUP_ROOT: &str = "kubepods";
 
 fn main() {
-    let arg = std::env::args().nth(1);
+    let args: Vec<String> = std::env::args().skip(1).collect();
 
-    if arg.as_deref() == Some("--version") {
-        let _ = std::io::stdout().write_all(format!("k3dev-agent {}\n", VERSION).as_bytes());
-        return;
+    match args.first().map(String::as_str) {
+        Some("--version") => {
+            let _ = std::io::stdout().write_all(format!("k3dev-agent {}\n", VERSION).as_bytes());
+        }
+        Some("--watch") => {
+            let Some(secs) = args
+                .get(1)
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&s| s > 0)
+            else {
+                eprintln!("usage: k3dev-agent --watch SECS [cgroup-root]");
+                std::process::exit(2);
+            };
+            watch(Duration::from_secs(secs), &cgroup_root(args.get(2)));
+        }
+        _ => {
+            let ts = now_usec();
+            let cgroups = collect_cgroups(&cgroup_root(args.first()));
+            let (docker_names, _) = query_docker_containers();
+            let json = build_json(ts, &cgroups, &docker_names);
+            let _ = std::io::stdout().write_all(json.as_bytes());
+        }
     }
+}
 
-    let cgroup_root = arg
-        .filter(|a| is_safe_cgroup_root(a))
-        .unwrap_or_else(|| DEFAULT_CGROUP_ROOT.to_string());
+fn cgroup_root(arg: Option<&String>) -> String {
+    arg.filter(|a| is_safe_cgroup_root(a))
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_CGROUP_ROOT.to_string())
+}
 
-    let ts = SystemTime::now()
+fn now_usec() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
 
-    let cgroups = collect_cgroups(&cgroup_root);
-    let docker_names = query_docker_containers();
+/// One sample a line every `period` until stdin reaches EOF or stdout fails.
+fn watch(period: Duration, cgroup_root: &str) {
+    std::thread::spawn(|| {
+        let mut stdin = std::io::stdin();
+        let mut buf = [0u8; 256];
+        while matches!(stdin.read(&mut buf), Ok(n) if n > 0) {}
+        std::process::exit(0);
+    });
 
-    let json = build_json(ts, &cgroups, &docker_names);
-    let _ = std::io::stdout().write_all(json.as_bytes());
+    let mut names = HashMap::new();
+    // Every container in the last listing, pause containers included:
+    // container ids are never reused, so only a new one needs a new listing
+    let mut listed = HashSet::new();
+    let mut stdout = std::io::stdout();
+    loop {
+        let ts = now_usec();
+        let cgroups = collect_cgroups(cgroup_root);
+        if cgroups.keys().any(|id| !listed.contains(id)) {
+            (names, listed) = query_docker_containers();
+        }
+        let mut line = build_json(ts, &cgroups, &names);
+        line.push('\n');
+        if stdout
+            .write_all(line.as_bytes())
+            .and_then(|()| stdout.flush())
+            .is_err()
+        {
+            return;
+        }
+        std::thread::sleep(period);
+    }
 }
 
 // --- Cgroup collection ---
 
 struct CgroupStats {
     usage_usec: u64,
-    cpu_quota: i64,  // -1 = no limit ("max")
+    cpu_quota: i64, // -1 = no limit ("max")
     cpu_period: u64,
     mem_current: u64,
+    mem_inactive_file: u64,
     mem_max: i64, // -1 = no limit ("max")
 }
 
@@ -212,6 +272,8 @@ fn read_cgroup_v2_files(path: &Path) -> Option<CgroupStats> {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(0);
 
+    let mem_inactive_file = read_memory_stat(path, "inactive_file");
+
     // memory.max → number or "max"
     let mem_max_str = fs::read_to_string(path.join("memory.max")).unwrap_or_default();
     let mem_max = match mem_max_str.trim() {
@@ -224,8 +286,22 @@ fn read_cgroup_v2_files(path: &Path) -> Option<CgroupStats> {
         cpu_quota,
         cpu_period,
         mem_current,
+        mem_inactive_file,
         mem_max,
     })
+}
+
+/// One `<key> <value>` field of a cgroup's memory.stat, 0 when absent.
+fn read_memory_stat(path: &Path, key: &str) -> u64 {
+    fs::read_to_string(path.join("memory.stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0)
 }
 
 fn read_cgroup_v1_files(path: &Path) -> Option<CgroupStats> {
@@ -257,7 +333,7 @@ fn read_cgroup_v1_files(path: &Path) -> Option<CgroupStats> {
         None
     };
 
-    let (mem_current, mem_max) = if let Some(ref mp) = mem_path {
+    let (mem_current, mem_inactive_file, mem_max) = if let Some(ref mp) = mem_path {
         let mp = Path::new(mp);
         let current = fs::read_to_string(mp.join("memory.usage_in_bytes"))
             .ok()
@@ -275,9 +351,9 @@ fn read_cgroup_v1_files(path: &Path) -> Option<CgroupStats> {
                 }
             })
             .unwrap_or(-1);
-        (current, max)
+        (current, read_memory_stat(mp, "total_inactive_file"), max)
     } else {
-        (0, -1)
+        (0, 0, -1)
     };
 
     Some(CgroupStats {
@@ -285,20 +361,25 @@ fn read_cgroup_v1_files(path: &Path) -> Option<CgroupStats> {
         cpu_quota,
         cpu_period,
         mem_current,
+        mem_inactive_file,
         mem_max,
     })
 }
 
 // --- Docker socket query ---
 
+/// Container ids of k8s containers → (pod_name, namespace), and the ids of
+/// every running container listed.
+type Listing = (HashMap<String, (String, String)>, HashSet<String>);
+
 /// Query Docker daemon for running containers and extract container_id → (pod_name, namespace).
 /// Uses raw HTTP over Unix socket — no external dependencies.
 /// Tries the default socket first, falls back to the VM's raw socket on Docker Desktop
 /// where the proxy socket filters container visibility.
-fn query_docker_containers() -> HashMap<String, (String, String)> {
+fn query_docker_containers() -> Listing {
     // Try default socket first
     let result = query_docker_socket("/var/run/docker.sock");
-    if !result.is_empty() {
+    if !result.0.is_empty() {
         return result;
     }
 
@@ -309,13 +390,13 @@ fn query_docker_containers() -> HashMap<String, (String, String)> {
         return query_docker_socket(raw_socket.to_str().unwrap_or_default());
     }
 
-    HashMap::new()
+    Listing::default()
 }
 
-fn query_docker_socket(socket_path: &str) -> HashMap<String, (String, String)> {
+fn query_docker_socket(socket_path: &str) -> Listing {
     let mut stream = match UnixStream::connect(socket_path) {
         Ok(s) => s,
-        Err(_) => return HashMap::new(),
+        Err(_) => return Listing::default(),
     };
 
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -323,19 +404,19 @@ fn query_docker_socket(socket_path: &str) -> HashMap<String, (String, String)> {
 
     let request = b"GET /containers/json HTTP/1.0\r\nHost: localhost\r\n\r\n";
     if stream.write_all(request).is_err() {
-        return HashMap::new();
+        return Listing::default();
     }
 
     let mut response = Vec::new();
     if stream.read_to_end(&mut response).is_err() {
-        return HashMap::new();
+        return Listing::default();
     }
 
     let response_str = String::from_utf8_lossy(&response);
 
     let body = match response_str.find("\r\n\r\n") {
         Some(pos) => &response_str[pos + 4..],
-        None => return HashMap::new(),
+        None => return Listing::default(),
     };
 
     parse_container_list(body)
@@ -343,8 +424,9 @@ fn query_docker_socket(socket_path: &str) -> HashMap<String, (String, String)> {
 
 /// Extract container Id and Names from Docker API JSON response.
 /// Minimal parser — no serde, handles the specific Docker list format.
-fn parse_container_list(body: &str) -> HashMap<String, (String, String)> {
+fn parse_container_list(body: &str) -> Listing {
     let mut map = HashMap::new();
+    let mut ids = HashSet::new();
     let mut pos = 0;
 
     while pos < body.len() {
@@ -359,9 +441,12 @@ fn parse_container_list(body: &str) -> HashMap<String, (String, String)> {
             None => break,
         };
         let container_id = &body[id_start..id_end];
+        ids.insert(container_id.to_string());
 
         // Find "Names":[" after this Id (within the same object)
-        let search_end = body[id_end..].find("\"Id\":\"").map_or(body.len(), |p| id_end + p);
+        let search_end = body[id_end..]
+            .find("\"Id\":\"")
+            .map_or(body.len(), |p| id_end + p);
         let search_region = &body[id_end..search_end];
 
         if let Some(names_offset) = search_region.find("\"Names\":[\"") {
@@ -387,7 +472,7 @@ fn parse_container_list(body: &str) -> HashMap<String, (String, String)> {
         pos = id_end + 1;
     }
 
-    map
+    (map, ids)
 }
 
 // --- JSON output ---
@@ -429,6 +514,8 @@ fn build_json(
         push_u64(&mut out, stats.cpu_period);
         out.push_str(",\"mem\":");
         push_u64(&mut out, stats.mem_current);
+        out.push_str(",\"mif\":");
+        push_u64(&mut out, stats.mem_inactive_file);
         out.push_str(",\"ml\":");
         push_i64(&mut out, stats.mem_max);
         out.push('}');
@@ -457,5 +544,26 @@ fn push_json_escaped(s: &mut String, v: &str) {
             '\n' => s.push_str("\\n"),
             _ => s.push(ch),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_names_pod_containers_and_keeps_every_id() {
+        let body = r#"[{"Id":"aaa","Names":["/k8s_app_web-1_shop_uid_0"],"ImageID":"sha"},
+            {"Id":"bbb","Names":["/k8s_POD_web-1_shop_uid_0"]},
+            {"Id":"ccc","Names":["/registry"]}]"#;
+        let (names, ids) = parse_container_list(body);
+        assert_eq!(
+            names.get("aaa"),
+            Some(&("web-1".to_string(), "shop".to_string()))
+        );
+        assert_eq!(names.len(), 1);
+        // Pause and non-k8s containers are listed too, so they don't count
+        // as new on the next sample
+        assert_eq!(ids, HashSet::from(["aaa", "bbb", "ccc"].map(String::from)));
     }
 }

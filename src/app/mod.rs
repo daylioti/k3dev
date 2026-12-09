@@ -3,7 +3,7 @@
 //! This module contains the main App struct and its supporting types,
 //! split into focused submodules for maintainability.
 
-mod commands;
+pub(crate) mod commands;
 mod events;
 pub(crate) mod messages;
 mod refresh;
@@ -26,8 +26,8 @@ use bollard::Docker;
 
 use crate::cluster::{ClusterConfig, ClusterStatus, ContainerPullProgress, ContainerStats};
 use crate::config::{
-    Config, ConfigLoader, ConfigValidator, InfoBlock, RefreshConfig, RefreshScheduler, RefreshTask,
-    VisibleCheck,
+    command_name_path, CommandGroup, Config, ConfigLoader, ConfigValidator, InfoBlock,
+    RefreshConfig, RefreshScheduler, RefreshTask, VisibleCheck,
 };
 use crate::k8s::PendingPodInfo;
 use crate::k8s::{K8sClient, ShellSessionHandle};
@@ -35,7 +35,7 @@ use crate::keybindings::KeybindingResolver;
 use crate::ui::components::{
     ActionBar, ClusterAction, ClusterSwitcher, CommandPalette, ConfirmPopup, DetailTab,
     DiagnosticsOverlay, HelpOverlay, InputForm, Menu, Output, OutputPopup, PodDetailPanel,
-    PodStats,
+    PodStats, ServiceMapView,
 };
 use crate::ui::{AppLayout, Styles};
 use std::collections::{HashMap, HashSet};
@@ -102,6 +102,7 @@ pub enum AppMode {
     Diagnostics,
     Shell,
     ClusterSwitch,
+    ServiceMap,
 }
 
 /// Why [`App::run`] returned.
@@ -137,6 +138,7 @@ pub struct App {
     confirm_popup: ConfirmPopup,
     diagnostics_overlay: DiagnosticsOverlay,
     pod_detail_panel: PodDetailPanel,
+    service_map: ServiceMapView,
     styles: Styles,
 
     // State
@@ -199,6 +201,11 @@ pub struct App {
     // Cancellation
     cancel_token: Option<CancellationToken>,
 
+    // Flow stream feeding the service map, while the map is open
+    service_map_cancel: Option<CancellationToken>,
+    // Bumped per stream, so updates from a closed one are dropped
+    service_map_generation: u64,
+
     // Unified refresh scheduler
     scheduler: RefreshScheduler,
 
@@ -222,12 +229,25 @@ pub struct App {
 
     // Runtime state for `visible` probes attached to commands / info blocks.
     pub(super) visibility_tasks: Vec<VisibilityTask>,
+    // Bumped whenever `visibility_tasks` is rebuilt; results of probes started
+    // before carry the old value and are dropped, their ids being stale.
+    pub(super) visibility_generation: u64,
     // Command paths currently hidden (mirror of `!task.visible`).
     pub(super) hidden_command_paths: HashSet<Vec<usize>>,
     // Info-block indices currently hidden.
     pub(super) hidden_info_blocks: HashSet<usize>,
     // Set when a command-visibility flip needs a (deferred) menu+palette rebuild.
     pub(super) visibility_menu_dirty: bool,
+
+    // The config file's commands; `config.commands` is these merged with the
+    // cluster's.
+    pub(super) file_commands: Vec<CommandGroup>,
+    // Cancels the ConfigMap command watch when dropped; None while not running.
+    pub(super) cluster_commands_watch: Option<tokio_util::sync::DropGuard>,
+    // Bumped per watch, so updates from a stopped one are dropped.
+    pub(super) cluster_commands_session: u64,
+    // Whether `config.commands` holds commands from the cluster.
+    pub(super) has_cluster_commands: bool,
 
     // Bumped whenever the pod list is replaced; part of the highlight cache key.
     pub(super) pods_generation: u64,
@@ -375,6 +395,7 @@ impl App {
         }
 
         Ok(Self {
+            file_commands: config.commands.clone(),
             config,
             cluster_config,
             refresh_config,
@@ -391,6 +412,7 @@ impl App {
             confirm_popup: ConfirmPopup::with_theme(theme),
             diagnostics_overlay: DiagnosticsOverlay::with_theme(theme),
             pod_detail_panel: PodDetailPanel::with_theme(theme),
+            service_map: ServiceMapView::with_theme(theme),
             styles: Styles::from_theme(theme),
             focus: FocusArea::Content,
             mode: AppMode::Normal,
@@ -418,6 +440,8 @@ impl App {
             message_rx,
             switch_to: None,
             cancel_token: None,
+            service_map_cancel: None,
+            service_map_generation: 0,
             scheduler,
             keybinding_resolver,
             current_layout: None,
@@ -426,9 +450,13 @@ impl App {
             preflight_auto_triggered: false,
             info_blocks,
             visibility_tasks,
+            visibility_generation: 0,
             hidden_command_paths,
             hidden_info_blocks,
             visibility_menu_dirty: false,
+            cluster_commands_watch: None,
+            cluster_commands_session: 0,
+            has_cluster_commands: false,
             pods_generation: 0,
             highlight_cache_key: None,
         })
@@ -481,6 +509,69 @@ impl App {
             .set_hidden_command_paths(self.hidden_command_paths.clone());
         self.command_palette
             .load_custom_commands(&self.config.commands, &self.hidden_command_paths);
+    }
+
+    /// Swap in a new command tree (the config file's, merged with the
+    /// cluster's) and rebuild the menu, palette and command visibility probes.
+    /// A gated entry still there by name keeps its last result, so an edit to
+    /// one ConfigMap doesn't blink every gated entry out until its next probe.
+    pub(super) fn set_commands(&mut self, groups: Vec<CommandGroup>) {
+        let previous: HashMap<Vec<String>, bool> = self
+            .visibility_tasks
+            .iter()
+            .filter_map(|task| match &task.target {
+                VisibilityTarget::Command { path } => Some((
+                    command_name_path(&self.config.commands, path)?,
+                    task.visible,
+                )),
+                VisibilityTarget::InfoBlock { .. } => None,
+            })
+            .collect();
+
+        self.visibility_generation += 1;
+        self.visibility_tasks
+            .retain(|task| matches!(task.target, VisibilityTarget::InfoBlock { .. }));
+        for task in &mut self.visibility_tasks {
+            task.in_flight = false;
+        }
+
+        let now = Instant::now();
+        let first_command_task = self.visibility_tasks.len();
+        let mut hidden: HashSet<Vec<usize>> = HashSet::new();
+        for (group_idx, group) in groups.iter().enumerate() {
+            for (entry_idx, entry) in group.commands.iter().enumerate() {
+                seed_command_visibility(
+                    entry,
+                    vec![group_idx, entry_idx],
+                    now,
+                    &mut self.visibility_tasks,
+                    &mut hidden,
+                );
+            }
+        }
+        for task in &mut self.visibility_tasks[first_command_task..] {
+            let VisibilityTarget::Command { path } = &task.target else {
+                continue;
+            };
+            let was_visible = command_name_path(&groups, path)
+                .and_then(|names| previous.get(&names).copied())
+                .unwrap_or(false);
+            if was_visible {
+                task.visible = true;
+                hidden.remove(path);
+            }
+        }
+
+        self.config.commands = groups;
+        self.hidden_command_paths = hidden;
+        self.menu.set_commands(self.config.commands.clone());
+        self.menu
+            .set_hidden_command_paths(self.hidden_command_paths.clone());
+        self.command_palette
+            .load_custom_commands(&self.config.commands, &self.hidden_command_paths);
+        self.visibility_menu_dirty = false;
+        // Pod gates are answered from the pod list at once
+        self.recompute_pod_visibility();
     }
 
     /// Re-evaluate every `type: pod` visibility gate against the in-memory pod
@@ -874,6 +965,9 @@ impl App {
         }
         if self.mode == AppMode::ClusterSwitch {
             self.cluster_switcher.render(frame, frame.area());
+        }
+        if self.mode == AppMode::ServiceMap {
+            self.service_map.render(frame, frame.area());
         }
     }
 

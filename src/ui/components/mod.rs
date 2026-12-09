@@ -10,6 +10,7 @@ mod output;
 mod output_popup;
 mod pod_detail_panel;
 mod pod_stats;
+mod service_map;
 pub mod shell_view;
 
 pub use action_bar::{ActionBar, ClusterAction};
@@ -19,8 +20,12 @@ pub use confirm_popup::ConfirmPopup;
 pub use diagnostics_overlay::DiagnosticsOverlay;
 pub use help_overlay::HelpOverlay;
 pub use input_form::InputForm;
+// Read by the desktop app's input dialog, which the binary links from the library
+#[allow(unused_imports)]
+pub use input_form::{FieldKind, InputField};
 pub use menu::{ActivePortForward, InfoBlockView, Menu};
 pub use output::{Output, OutputLine, OutputType};
 pub use output_popup::OutputPopup;
 pub use pod_detail_panel::{DetailTab, PodDetailPanel};
 pub use pod_stats::{ContainerPullInfo, PodStat, PodState, PodStats};
+pub use service_map::ServiceMapView;

@@ -10,13 +10,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cluster::config::K3S_API_PORT;
 use crate::cluster::diagnostics::{run_all_diagnostics, run_preflight_checks};
+use crate::cluster::ClusterStatus;
 use crate::cluster::DockerManager;
 use crate::cluster::{ClusterManager, HostsUpdateResult, IngressManager};
 use crate::commands::{CommandContext, PaletteCommandId};
 use crate::config::{
-    get_exec_placeholders, CommandEntry, ExecutionTarget, InputDefinition, RefreshTask,
+    get_exec_placeholders, substitute_exec_inputs, CommandEntry, ExecutionTarget, InputDefinition,
+    RefreshTask,
 };
-use crate::k8s::PodExecutor;
+use crate::k8s::{K8sClient, PodExecutor};
 use crate::ui::components::{ClusterAction, DetailTab, OutputLine, SwitcherEntry};
 
 use super::{App, AppMessage, AppMode, FocusArea};
@@ -60,6 +62,7 @@ impl App {
             }
             PaletteCommandId::AppUpdateHosts => self.trigger_manual_hosts_update(),
             PaletteCommandId::AppSwitchCluster => self.open_cluster_switcher(),
+            PaletteCommandId::AppServiceMap => self.open_service_map(),
             PaletteCommandId::AppHelp => self.mode = AppMode::Help,
             PaletteCommandId::AppQuit => self.should_quit = true,
             PaletteCommandId::NavFocusMenu => self.focus = FocusArea::Content,
@@ -79,7 +82,7 @@ impl App {
         let mut recorded: Vec<_> = crate::cluster::config_registry::all().into_iter().collect();
         // Most recently opened first — the cluster you were just on is the one
         // you are most likely to bounce back to.
-        recorded.sort_by(|a, b| b.1.last_used.cmp(&a.1.last_used));
+        recorded.sort_by_key(|a| std::cmp::Reverse(a.1.last_used));
 
         let entries: Vec<SwitcherEntry> = recorded
             .into_iter()
@@ -365,29 +368,7 @@ impl App {
         // Substitute placeholders
         let mut cmd = cmd.clone();
         if let Some(exec) = &mut cmd.exec {
-            let subst = |s: &mut String| {
-                for (key, value) in &values {
-                    let pattern = format!("@{}", key);
-                    *s = s.replace(&pattern, value);
-                }
-            };
-            match &mut exec.target {
-                ExecutionTarget::Host => {}
-                ExecutionTarget::Docker { container } => subst(container),
-                ExecutionTarget::Kubernetes {
-                    namespace,
-                    selector,
-                    pod_name,
-                    container,
-                } => {
-                    subst(namespace);
-                    subst(selector);
-                    subst(pod_name);
-                    subst(container);
-                }
-            }
-            subst(&mut exec.workdir);
-            subst(&mut exec.cmd);
+            substitute_exec_inputs(exec, &values);
         }
 
         self.dispatch_command(&cmd);
@@ -584,6 +565,67 @@ impl App {
         tokio::spawn(async move {
             run_all_diagnostics(cluster_config, message_tx).await;
         });
+    }
+
+    /// Open the service map and start streaming flows from the Cilium agent
+    pub(super) fn open_service_map(&mut self) {
+        if self.cluster_status != ClusterStatus::Running {
+            self.output
+                .add_warning("The service map needs a running cluster");
+            return;
+        }
+        self.close_service_map();
+        self.service_map_generation += 1;
+        let generation = self.service_map_generation;
+        let cancel = CancellationToken::new();
+        self.service_map_cancel = Some(cancel.clone());
+        self.service_map.reset();
+        self.mode = AppMode::ServiceMap;
+
+        let tx = self.message_tx.clone();
+        let client = self.k8s_client.clone();
+        let kubeconfig = self.cluster_config.kubeconfig.clone();
+        let context = self.cluster_config.context.clone();
+        let bpf_root = self.cluster_config.cilium_bpf_root();
+        tokio::spawn(async move {
+            let client = match client {
+                Some(c) => c,
+                None => match K8sClient::new(kubeconfig.as_deref(), context.as_deref()).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let status = crate::traffic::SourceStatus::Error(format!("{:#}", e));
+                        let _ = tx
+                            .send(AppMessage::ServiceMapUpdate(
+                                generation,
+                                crate::traffic::Update::Status(status),
+                            ))
+                            .await;
+                        return;
+                    }
+                },
+            };
+            // Ends when the stream is cancelled and drops its sender
+            let mut updates = crate::traffic::spawn(client.client().clone(), bpf_root, cancel);
+            while let Some(update) = updates.recv().await {
+                if tx
+                    .send(AppMessage::ServiceMapUpdate(generation, update))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Close the service map and stop its flow stream
+    pub(super) fn close_service_map(&mut self) {
+        if let Some(cancel) = self.service_map_cancel.take() {
+            cancel.cancel();
+        }
+        if self.mode == AppMode::ServiceMap {
+            self.mode = AppMode::Normal;
+        }
     }
 
     /// Run preflight checks (can run without a started cluster)
@@ -1098,7 +1140,7 @@ fn matches_target(target: &KubernetesTargetOwned, pod: &crate::ui::components::P
 
 /// Run a host-side shell command, streaming combined stdout+stderr to the popup.
 /// `env` is added to the command's environment.
-async fn run_host_command(
+pub(crate) async fn run_host_command(
     command: &str,
     workdir: &str,
     env: &[(String, String)],
@@ -1115,6 +1157,9 @@ async fn run_host_command(
     }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // Stopping the command (a cancel, a timeout) stops the shell too, instead
+    // of leaving it running unseen. What it started in the background stays.
+    cmd.kill_on_drop(true);
 
     // Under the TUI, give the command a pty. Tools such as the AWS CLI prompt
     // for MFA on /dev/tty, which would otherwise be the terminal the TUI is
@@ -1179,7 +1224,7 @@ async fn run_host_command(
 }
 
 /// Run a one-shot command inside a docker container, sending output to the popup.
-async fn run_docker_command(
+pub(crate) async fn run_docker_command(
     container: &str,
     command: &str,
     workdir: &str,

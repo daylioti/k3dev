@@ -137,6 +137,15 @@ commands:
           target: { type: host }
           cmd: "xdg-open http://mailhog.local"
 
+# ---- Commands published by the cluster ------------------------------------
+# Merged into `commands:` from labelled ConfigMaps (see "Commands from the
+# cluster" below). All keys are optional; these are the defaults.
+cluster_commands:
+  enabled: true
+  selector: "k3dev/commands=true"   # label selector the ConfigMaps must match
+  namespace: ""                     # empty = every namespace
+  allow_host: false                 # accept host/docker targets from ConfigMaps
+
 # ---- Info blocks (sidebar widgets) -----------------------------------------
 # Each block runs its `exec` on its own interval and shows the output.
 info_blocks:
@@ -225,7 +234,7 @@ for the latest patch of the newest four k3s minor lines.
 
 - **`host`** — runs in your local shell; use `workdir` to set the directory. Like hooks, it gets `KUBECONFIG` (the cluster's pinned kubeconfig) and `K3DEV_CONTEXT`, so a bare `kubectl` reaches this cluster whatever your `current-context` is. The same applies to host-target info blocks and `visible:` checks.
 - **`docker`** — `docker exec` into a running container on the host daemon; requires `container`.
-- **`kubernetes`** — `kubectl exec` style; pod is located by `selector` OR `pod_name` (one required). Optional `namespace` (defaults to current) and `container` (defaults to first). This is the implicit default when `type:` is omitted.
+- **`kubernetes`** — `kubectl exec` style; pod is located by `selector` OR `pod_name` (one required). Optional `namespace` (defaults to current) and `container` (defaults to first). This is the implicit default when `type:` is omitted. The TUI runs it in the pod's interactive shell tab; the [desktop app](DESKTOP.md) runs it without a terminal and streams its output, so interactive commands need the TUI.
 
 ## Placeholders and @name
 
@@ -244,7 +253,7 @@ Each entry under `input:` defines one prompt, keyed by the `@name` placeholder i
 | `select`       | `prompt`, `options`, `default?`                   | The selected option (always exactly one)                 |
 | `multi-select` | `prompt`, `options`, `default?`, `required?`      | Selected options joined by a single space (e.g. `a c`)   |
 
-Form keys: `Tab`/`Shift+Tab` move between fields, `Up`/`Down` move within a select / multi-select, `Space` toggles in a multi-select, `Enter` on **Submit** confirms (with required-field validation), `Esc` cancels.
+Form keys: `Tab`/`Shift+Tab` move between fields, `Up`/`Down` move within a select / multi-select, `Space` toggles in a multi-select, `Enter` on **Submit** confirms (with required-field validation), `Esc` cancels. In the desktop app `Enter` runs the command from any field, and options can be clicked.
 
 ## Visibility (`visible:`)
 
@@ -257,6 +266,78 @@ visible: { type: container, container: k3dev-server }       # docker container e
 visible: { type: exec, target: {...}, cmd: "..." }          # full ExecConfig; exit 0 = visible
 visible: { type: pod, ..., interval: "10s" }                # override re-check cadence
 ```
+
+## Commands from the cluster (ConfigMaps)
+
+Besides the config file, commands can live in the cluster itself, e.g. shipped
+in an app's Helm chart next to the workloads they act on. k3dev reads every
+ConfigMap matching `cluster_commands.selector` (default `k3dev/commands=true`)
+in `cluster_commands.namespace` (default: every namespace). Each data key ending
+in `.yaml` or `.yml` holds a `commands:` section, and optionally a
+`placeholders:` section, in exactly the config file's form; other keys are
+ignored. A document with any other top-level section is rejected and reported,
+so a typo like `command:` doesn't silently load nothing.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: shop-commands
+  namespace: shop
+  labels:
+    k3dev/commands: "true"
+data:
+  commands.yaml: |
+    placeholders:
+      app: "app.kubernetes.io/name=shop"
+    commands:
+      - name: "Shop"
+        commands:
+          - name: "Shell"
+            exec:
+              target: { selector: "@app" }   # no namespace: runs in `shop`
+              cmd: "/bin/sh"
+          - name: "Clear cache"
+            visible: { type: pod, selector: "@app" }
+            exec:
+              target: { selector: "@app" }
+              cmd: "bin/console cache:clear"
+```
+
+- **Watched, not just read.** While the cluster runs, the ConfigMaps are
+  watched: creating, editing, relabelling or deleting one updates the menu,
+  command palette and keybindings within a moment, in the TUI and the desktop
+  app alike. When the cluster stops, its commands leave the menu until it is
+  back.
+- **Merging.** Groups with the same name are combined into one, as are
+  submenus (entries without `exec`); names compare ignoring case. When a
+  command name clashes, the first definition wins: the config file's, then the
+  ConfigMaps' in namespace/name order (keys in name order within one). So your
+  own `k3dev.yml` can override a command the cluster publishes. New groups and
+  commands are added after the existing ones.
+- **Placeholders.** A document's `placeholders:` apply to its own commands. A
+  placeholder the config file also defines takes the config file's value, so a
+  ConfigMap can ship defaults that each developer overrides locally (e.g. the
+  `@ns` an app was installed into). Placeholders that neither defines are left
+  as `@name` input prompts, as in the config file.
+- **Namespace.** A `kubernetes` target or a `type: pod` visibility check without
+  a `namespace` defaults to the ConfigMap's own namespace, so commands shipped
+  with an app find it wherever the app is installed.
+- **Errors.** A document that fails to parse or validate is skipped and reported
+  as a warning naming the ConfigMap and key, in the log file (and as a notice
+  in the desktop app); the other documents still load.
+- **Trust.** Anything that may write a ConfigMap in the cluster (a chart you
+  installed, a controller with ConfigMap access) can publish commands, so they
+  are held to a narrower set than the config file's. A ConfigMap's `visible:`
+  checks must be `type: pod` or `type: container`: checks that run a command
+  run on a timer without anyone choosing them, and are refused even in a pod (a
+  privileged one reaches the host). Commands must use a `kubernetes` target
+  unless the config file sets `allow_host: true`; `host` and `docker` targets
+  run on your machine. A document breaking either rule is refused whole and
+  reported like any other error. ConfigMap commands still run with your
+  kubeconfig's rights when you pick them, so narrow the selector or
+  `namespace` to sources you trust, or set `enabled: false` to read commands
+  from the config file only.
 
 ## Links
 

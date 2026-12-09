@@ -1,7 +1,7 @@
 //! Kubernetes operations using the kube crate (replaces kubectl commands)
 
 use anyhow::{anyhow, Context, Result};
-use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment};
 use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
@@ -61,6 +61,14 @@ impl KubeOps {
             kubeconfig,
             context,
         }
+    }
+
+    /// Use an already connected client instead of building one on first use
+    /// (see `IngressManager::with_client`)
+    #[allow(dead_code)]
+    pub fn with_client(mut self, client: Client) -> Self {
+        self.client = Some(client);
+        self
     }
 
     /// Build a client config, honoring the bound context when one is set and
@@ -136,6 +144,31 @@ impl KubeOps {
             match self.get_deployment_ready_replicas(name, namespace).await {
                 Ok(replicas) if replicas > 0 => return Ok(true),
                 _ => {}
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+        Ok(false)
+    }
+
+    /// Wait until every scheduled pod of a DaemonSet is ready. A DaemonSet
+    /// that does not exist yet counts as not ready.
+    pub async fn wait_for_daemonset_ready(
+        &mut self,
+        name: &str,
+        namespace: &str,
+        timeout_secs: u64,
+    ) -> Result<bool> {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs() < timeout_secs {
+            if let Ok(client) = self.client().await {
+                let daemonsets: Api<DaemonSet> = Api::namespaced(client.clone(), namespace);
+                if let Ok(Some(status)) = daemonsets.get(name).await.map(|ds| ds.status) {
+                    if status.desired_number_scheduled > 0
+                        && status.number_ready == status.desired_number_scheduled
+                    {
+                        return Ok(true);
+                    }
+                }
             }
             sleep(Duration::from_secs(2)).await;
         }

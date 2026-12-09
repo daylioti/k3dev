@@ -110,19 +110,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust + musl targets
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.93"
+          toolchain: "1.100"
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
 
       - name: Install cross
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Build k3dev helper binaries (amd64 + arm64)
         run: |
@@ -139,7 +139,7 @@ jobs:
       - name: Build socat (amd64 + arm64)
         run: |
           set -euo pipefail
-          SOCAT_VERSION="1.8.0.3"
+          SOCAT_VERSION="1.8.1.3"
           # Pinned upstream source checksum — the integrity guarantee for the
           # download. dest-unreach.org serves a self-signed cert, so TLS can't be
           # trusted (HTTPS would fail validation); this hash is what defeats a MITM,
@@ -148,13 +148,13 @@ jobs:
           # When bumping SOCAT_VERSION, update this hash too. Get the new value and
           # cross-check it against a distro (e.g. Alpine aports sha512sums) — do not
           # trust the upstream download.sha256sum (same insecure channel):
-          #   curl -sk https://www.dest-unreach.org/socat/download/socat-<ver>.tar.gz | sha512sum
-          SOCAT_SHA512="600a3387e9756e0937d2db49de9066df03d9818e4042da6b72109d1b5688dd72352754773a19bd2558fe93ec6a8a73e80e7cf2602fd915960f66c403fd89beef"
+          #   curl -s http://www.dest-unreach.org/socat/download/socat-<ver>.tar.gz | sha512sum
+          SOCAT_SHA512="cd5f88a347fc7ea9431e235d7151d2007cd37143132eea625f7520b68e703e4c95f99fe6959869b3f0300633f039f666850cf3b0e26d43affd540967a119a3f3"
           build_socat() {
             local arch="$1" platform="$2"
             docker run --rm --platform "${platform}" \
               -v "$PWD/helpers:/out" \
-              alpine:3.21 sh -c "
+              alpine:3.25 sh -c "
                 apk add -q build-base linux-headers && \
                 wget -q http://www.dest-unreach.org/socat/download/socat-${SOCAT_VERSION}.tar.gz \
                   -O /tmp/socat.tar.gz && \
@@ -181,7 +181,7 @@ jobs:
           done
 
       - name: Upload helpers artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: helpers
           path: helpers/
@@ -199,22 +199,22 @@ jobs:
         version: ${{ fromJson(needs.discover.outputs.versions) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download helpers artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: helpers
           path: helpers
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -233,7 +233,7 @@ jobs:
       # Append-only: each tag here is a unique, immutable k3s version (plus the
       # moving `:latest`). This step never overwrites or removes prior versions.
       - name: Build & push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: helpers
           file: docker/k3dev-k3s.Dockerfile

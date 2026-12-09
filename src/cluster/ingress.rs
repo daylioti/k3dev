@@ -149,7 +149,7 @@ impl IngressHealthStatus {
 }
 
 /// Ingress entry with host and all its paths
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct IngressEntry {
     pub host: String,
     pub paths: Vec<String>,
@@ -160,20 +160,12 @@ pub struct IngressHealthChecker;
 
 impl IngressHealthChecker {
     /// Check health of a single endpoint (host + path)
-    pub async fn check_endpoint(host: &str, path: &str) -> IngressHealthStatus {
+    async fn check_endpoint(
+        client: &reqwest::Client,
+        host: &str,
+        path: &str,
+    ) -> IngressHealthStatus {
         let url = format!("http://{}{}", host, path);
-
-        let client = match reqwest::Client::builder()
-            .danger_accept_invalid_certs(true)
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return IngressHealthStatus::Error,
-        };
-
         match client.get(&url).send().await {
             Ok(resp) => match resp.status().as_u16() {
                 200..=299 => IngressHealthStatus::Healthy,
@@ -197,11 +189,26 @@ impl IngressHealthChecker {
             }
         }
 
+        // One client for the round: building one loads the TLS roots
+        let Ok(client) = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
+            return endpoints
+                .into_iter()
+                .map(|(host, path)| (format!("{}|{}", host, path), IngressHealthStatus::Error))
+                .collect();
+        };
+
         // Check all endpoints in parallel
+        let client = &client;
         let futures: Vec<_> = endpoints
             .into_iter()
             .map(|(host, path)| async move {
-                let status = Self::check_endpoint(&host, &path).await;
+                let status = Self::check_endpoint(client, &host, &path).await;
                 let key = format!("{}|{}", host, path);
                 (key, status)
             })
@@ -253,6 +260,15 @@ impl IngressManager {
             target_ip,
             kube_ops: KubeOps::for_cluster(config),
         }
+    }
+
+    /// Use an already connected client for the cluster API. Only the desktop
+    /// app, linked from the library, calls it: the binary's own build of this
+    /// module sees no caller.
+    #[allow(dead_code)]
+    pub fn with_client(mut self, client: kube::Client) -> Self {
+        self.kube_ops = self.kube_ops.with_client(client);
+        self
     }
 
     /// Get the Traefik dashboard domain based on configured domain

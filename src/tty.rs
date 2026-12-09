@@ -81,7 +81,7 @@ mod unix {
     use anyhow::Context;
     use nix::fcntl::{fcntl, FcntlArg, OFlag};
     use nix::pty::{openpty, Winsize};
-    use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+    use std::os::fd::{AsFd, OwnedFd};
     use std::process::Stdio;
     use std::sync::Arc;
     use tokio::io::unix::AsyncFd;
@@ -112,9 +112,12 @@ mod unix {
                 ws_ypixel: 0,
             };
             let pty = openpty(Some(&size), None).context("Failed to open pty")?;
-            fcntl(pty.master.as_raw_fd(), FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
+            fcntl(&pty.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))
                 .context("Failed to make pty master non-blocking")?;
-            let master = AsyncFd::new(pty.master).context("Failed to register pty master")?;
+            // SAFETY: the AsyncFd takes ownership of the OwnedFd, so the
+            // descriptor stays open and unchanged while it is registered.
+            let master = unsafe { AsyncFd::register(pty.master) }
+                .context("Failed to register pty master")?;
             Ok(Self {
                 master: Arc::new(master),
                 slave: Some(pty.slave),
@@ -191,7 +194,7 @@ mod unix {
                 return;
             };
             match guard.try_io(|fd| {
-                nix::unistd::read(fd.get_ref().as_raw_fd(), &mut buf).map_err(std::io::Error::from)
+                nix::unistd::read(fd.get_ref(), &mut buf).map_err(std::io::Error::from)
             }) {
                 // EOF, or EIO once the slave side is closed
                 Ok(Ok(0)) | Ok(Err(_)) => return,

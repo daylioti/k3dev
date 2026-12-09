@@ -57,13 +57,13 @@ impl K3sManager {
     /// CLI contract version of the embedded k3dev-agent. Bump in lockstep with
     /// `agent/src/main.rs::VERSION` so a stale agent baked into a prebuilt image
     /// is replaced instead of silently reported as present.
-    pub(crate) const AGENT_VERSION: &'static str = "2";
+    pub(crate) const AGENT_VERSION: &'static str = "4";
 
     /// Version of the embedded k3dev-criproxy. Bump in lockstep with
     /// `criproxy/src/main.rs::VERSION` whenever the proxy changes, so clusters
     /// replace the copy they already have. An integer: the container
     /// entrypoint compares it numerically.
-    pub(crate) const CRIPROXY_VERSION: &'static str = "2";
+    pub(crate) const CRIPROXY_VERSION: &'static str = "3";
 
     /// Socket cri-dockerd talks to — served by k3dev-criproxy
     pub(crate) const PROXY_DOCKER_SOCK: &'static str = "/var/run/docker.sock";
@@ -101,6 +101,9 @@ impl K3sManager {
     /// After 30s, any proxy on disk is started rather than none: an older
     /// k3dev starting this container uploads its own, older proxy, and an
     /// outdated proxy beats a cluster that never comes up.
+    ///
+    /// `--node` puts `hostNetwork` pods, the CNI agent among them, into this
+    /// container's network namespace.
     pub(crate) fn criproxy_prologue(config: &ClusterConfig) -> String {
         format!(
             "i=0; until v=$(/usr/local/bin/k3dev-criproxy --version 2>/dev/null) && \
@@ -108,14 +111,36 @@ impl K3sManager {
                {{ [ $i -ge 150 ] && [ -x /usr/local/bin/k3dev-criproxy ]; }}; \
              do sleep 0.2; i=$((i+1)); done; \
              (while true; do /usr/local/bin/k3dev-criproxy \
-               --listen {listen} --upstream {upstream} --cluster {cluster}; \
+               --listen {listen} --upstream {upstream} --cluster {cluster} \
+               --node {node}; \
                sleep 1; done) & \
              while [ ! -S {listen} ]; do sleep 0.1; done; ",
             version = Self::CRIPROXY_VERSION,
             listen = Self::PROXY_DOCKER_SOCK,
             upstream = Self::upstream_docker_sock(),
             cluster = config.cluster_name,
+            node = config.container_name,
         )
+    }
+
+    /// Shell run before k3s starts: the CRI proxy and, with it, Cilium's node
+    /// setup. Without the proxy, `hostNetwork` pods land in the host's network
+    /// namespace, where a CNI agent must never run, so the cluster keeps the
+    /// flannel k3s embeds (see `k3s_server_args`).
+    pub(crate) fn server_prologue(
+        config: &ClusterConfig,
+        docker_root: &str,
+        use_proxy: bool,
+    ) -> String {
+        if use_proxy {
+            format!(
+                "{}{}",
+                crate::cluster::cilium::prologue(config, docker_root),
+                Self::criproxy_prologue(config)
+            )
+        } else {
+            String::new()
+        }
     }
 
     /// Build the `k3s server` flag list shared by fresh and snapshot startup.
@@ -134,6 +159,9 @@ impl K3sManager {
         } else {
             String::new()
         };
+        // Cilium needs the proxy (see `server_prologue`). Single node, so the
+        // flannel fallback routes directly instead of through an overlay.
+        let flannel_backend = if use_proxy { "none" } else { "host-gw" };
 
         format!(
             "/bin/k3s server \
@@ -143,7 +171,7 @@ impl K3sManager {
              --disable=servicelb \
              --disable-cloud-controller \
              --disable-network-policy \
-             --flannel-backend=host-gw \
+             --flannel-backend={flannel_backend} \
              --cluster-cidr={cluster_cidr} \
              --service-cidr={service_cidr} \
              --cluster-dns={cluster_dns} \
@@ -157,6 +185,7 @@ impl K3sManager {
              --kube-apiserver-arg=enable-admission-plugins=NodeRestriction \
              --kube-controller-manager-arg=concurrent-deployment-syncs=1",
             docker_endpoint = docker_endpoint,
+            flannel_backend = flannel_backend,
             node = config.node_name(),
             cluster_cidr = config.cluster_cidr(),
             service_cidr = config.service_cidr(),
@@ -233,13 +262,7 @@ impl K3sManager {
             .container_status(&self.config.container_name)
             .await
         {
-            Some(status) => match status.as_str() {
-                "running" => ClusterStatus::Running,
-                "exited" | "dead" => ClusterStatus::Stopped,
-                "restarting" => ClusterStatus::Starting,
-                "paused" => ClusterStatus::Paused,
-                _ => ClusterStatus::Unknown,
-            },
+            Some(status) => ClusterStatus::from_container_state(&status),
             None => ClusterStatus::NotCreated,
         }
     }
@@ -285,6 +308,18 @@ impl K3sManager {
                     .await;
             }
             return Ok(StartOutcome::AlreadyRunning);
+        }
+
+        // This cluster on top of the ones already running
+        let others = self
+            .docker
+            .list_cluster_servers()
+            .await
+            .into_iter()
+            .filter(|c| *c != self.config.cluster_name)
+            .count();
+        if let Some(warning) = PlatformInfo::inotify_shortfall(others + 1) {
+            let _ = output_tx.send(OutputLine::warning(warning)).await;
         }
 
         // A container that was created but never started is what a failed or
@@ -363,6 +398,19 @@ impl K3sManager {
             // older version has no pinned kubeconfig yet, and the merged entry
             // can be stale if the API port changed while it was stopped.
             self.setup_kubeconfig().await?;
+
+            // A container created by an older k3dev keeps the stats agent it
+            // got then; replace it when its version differs. Stats fall back
+            // to the slower way without it, so a failure doesn't stop the start.
+            if let Err(e) = self.install_agent().await {
+                tracing::warn!(error = %e, "Failed to update stats agent");
+                let _ = output_tx
+                    .send(OutputLine::warning(format!(
+                        "Could not update the stats agent: {:#}",
+                        e
+                    )))
+                    .await;
+            }
 
             // Execute on_cluster_available hooks
             if self.config.hooks.has_hooks() {
@@ -527,13 +575,9 @@ impl K3sManager {
                 "nsenter --mount=/proc/1/ns/mnt modprobe br_netfilter 2>/dev/null || true && \
                  sysctl -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true && \
                  mkdir -p /run/k3s {cgroup_path} && \
-                 {proxy}{server}",
+                 {prologue}{server}",
                 cgroup_path = self.config.cgroup_root_path(),
-                proxy = if use_proxy {
-                    Self::criproxy_prologue(&self.config)
-                } else {
-                    String::new()
-                },
+                prologue = Self::server_prologue(&self.config, &docker_root, use_proxy),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
             ),
         ];
@@ -616,6 +660,21 @@ impl K3sManager {
         // The container's entrypoint blocks until this lands, so it has to be
         // uploaded before anything waits on the API.
         if use_proxy {
+            // k3s is still waiting for the proxy, so the manifest is in place
+            // before it scans the auto-deploy directory. A snapshot carries it.
+            if let Err(e) = self
+                .docker
+                .copy_to_container(
+                    &self.config.container_name,
+                    crate::cluster::cilium::MANIFEST_PATH,
+                    crate::cluster::cilium::helm_chart(&self.config, &docker_root).as_bytes(),
+                    Self::RANCHER_DATA_PATH,
+                )
+                .await
+            {
+                self.discard_container().await;
+                return Err(e).context("Failed to install the Cilium manifest");
+            }
             let _ = output_tx
                 .send(OutputLine::info("Installing CRI filtering proxy..."))
                 .await;
@@ -1032,9 +1091,11 @@ impl K3sManager {
 
     /// Shell script that releases the cluster state left in the host mount
     /// namespace: lazily unmount everything this cluster's k3s mounted under
-    /// Docker's data root, then delete its kubelet state directory (it lives on
-    /// the host filesystem, not in a volume, so removing volumes does not clear
-    /// it).
+    /// Docker's data root, then delete its kubelet and Cilium state directories
+    /// (they live on the host filesystem, not in a volume, so removing volumes
+    /// does not clear them), and release its bpffs mount with the eBPF maps
+    /// pinned there. That mount lives outside the data root, in the host mount
+    /// namespace, which the script enters through PID 1.
     ///
     /// Returns `None` unless the data root is a plain absolute path and the
     /// cluster name a plain path component. Both are interpolated into a script
@@ -1057,6 +1118,7 @@ impl K3sManager {
             return None;
         }
         let kubelet = config.kubelet_root_dir(root);
+        let cilium = config.cilium_run_dir(root);
         // `.` is the only regex metacharacter the guard above lets through, and
         // it shows up in a rootless data root (~/.local/share/docker) or a
         // dotted cluster name, where an unescaped `.` would widen the pattern
@@ -1064,19 +1126,25 @@ impl K3sManager {
         let escape = |s: &str| s.replace('.', "\\.");
         // Unmount deepest paths first (sort -r) so parent mounts are freed after
         // their children. Covers pod mounts under the kubelet root and the
-        // local-path/PV and rancher volume data directories. The kubelet
+        // local-path/PV and rancher volume data directories. A state
         // directory is only deleted once nothing is mounted under it, so a
         // failed unmount can never make `rm -rf` delete through a live bind mount.
         Some(format!(
             "awk '{{print $2}}' /proc/mounts | \
-             grep -E '^({kubelet_pattern}|{root}/volumes/({rancher}|{pv}))(/|$)' | \
+             grep -E '^({kubelet_pattern}|{cilium_pattern}|{root}/volumes/({rancher}|{pv}))(/|$)' | \
              sort -r | while IFS= read -r m; do umount -l \"$m\" 2>/dev/null || true; done; \
-             awk '{{print $2}}' /proc/mounts | grep -qE '^{kubelet_pattern}(/|$)' || rm -rf \"{kubelet}\"",
+             awk '{{print $2}}' /proc/mounts | grep -qE '^{kubelet_pattern}(/|$)' || rm -rf \"{kubelet}\"; \
+             awk '{{print $2}}' /proc/mounts | grep -qE '^{cilium_pattern}(/|$)' || rm -rf \"{cilium}\"; \
+             nsenter --mount=/proc/1/ns/mnt -- sh -c 'umount -l {bpf} 2>/dev/null; rmdir {bpf} 2>/dev/null'; \
+             true",
             kubelet_pattern = escape(&kubelet),
+            cilium_pattern = escape(&cilium),
             root = escape(root),
             rancher = escape(&config.rancher_volume_name()),
             pv = escape(&config.local_pv_volume_name()),
             kubelet = kubelet,
+            cilium = cilium,
+            bpf = config.cilium_bpf_root(),
         ))
     }
 
@@ -1109,6 +1177,8 @@ impl K3sManager {
                 docker_root.clone(),
                 "bind-propagation=rshared".to_string(),
             )],
+            // The bpffs mount is released from the host mount namespace
+            pid_host: true,
             entrypoint: Some(String::new()),
             command: Some(vec!["/bin/sh".to_string(), "-c".to_string(), script]),
             security_opt: vec!["apparmor=unconfined".to_string()],
@@ -1250,9 +1320,9 @@ mod tests {
     fn host_cleanup_script_targets_cluster_paths_only() {
         let script = K3sManager::host_cleanup_script(&named("alpha"), "/mnt/data/docker").unwrap();
 
-        // Unmounts only this cluster's kubelet root and volumes, deepest first
+        // Unmounts only this cluster's state dirs and volumes, deepest first
         assert!(script.contains(
-            "^(/mnt/data/docker/kubelet-alpha|/mnt/data/docker/volumes/(alpha-rancher-data|alpha-local-pv-data))(/|$)"
+            "^(/mnt/data/docker/kubelet-alpha|/mnt/data/docker/cilium-alpha|/mnt/data/docker/volumes/(alpha-rancher-data|alpha-local-pv-data))(/|$)"
         ));
         assert!(script.contains("sort -r"));
         assert!(script.contains("while IFS= read -r m"));
@@ -1261,6 +1331,14 @@ mod tests {
         // Kubelet state is only deleted when nothing is mounted under it
         assert!(script.contains(
             "grep -qE '^/mnt/data/docker/kubelet-alpha(/|$)' || rm -rf \"/mnt/data/docker/kubelet-alpha\""
+        ));
+        assert!(script.contains(
+            "grep -qE '^/mnt/data/docker/cilium-alpha(/|$)' || rm -rf \"/mnt/data/docker/cilium-alpha\""
+        ));
+
+        // The cluster's bpffs is released in the host mount namespace
+        assert!(script.contains(
+            "nsenter --mount=/proc/1/ns/mnt -- sh -c 'umount -l /sys/fs/bpf/k3dev-alpha"
         ));
     }
 

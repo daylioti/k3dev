@@ -391,7 +391,58 @@ impl InputForm {
     pub fn is_submit_focused(&self) -> bool {
         self.submit_focused
     }
+}
 
+/// Direct access for the desktop app's input dialog, driven by clicks as well
+/// as keys. The binary builds this module itself but links the desktop app
+/// from the library, so there these look unused.
+#[allow(dead_code)]
+impl InputForm {
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn fields(&self) -> &[InputField] {
+        &self.fields
+    }
+
+    /// Index of the focused field; `None` while Submit has focus.
+    pub fn focused_index(&self) -> Option<usize> {
+        (!self.submit_focused).then_some(self.focused_field)
+    }
+
+    /// Focus a field directly (a click, in the desktop app).
+    pub fn focus_field(&mut self, index: usize) {
+        if index < self.fields.len() {
+            self.focused_field = index;
+            self.submit_focused = false;
+        }
+    }
+
+    /// Pick option `option` of field `index`: a select selects it, a
+    /// multi-select toggles it.
+    pub fn choose_option(&mut self, index: usize, option: usize) {
+        self.clear_errors();
+        self.focus_field(index);
+        let Some(field) = self.fields.get_mut(index) else {
+            return;
+        };
+        match &mut field.kind {
+            FieldKind::Select { options, selected } if option < options.len() => {
+                *selected = option;
+            }
+            FieldKind::MultiSelect {
+                checked, cursor, ..
+            } if option < checked.len() => {
+                checked[option] = !checked[option];
+                *cursor = option;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl InputForm {
     /// Validate required fields. Returns true if all required fields are filled.
     /// Sets per-field `error` for any required-but-empty field.
     pub fn validate(&mut self) -> bool {
@@ -803,5 +854,40 @@ mod tests {
         form.move_option_down();
         form.toggle_multi_select(); // toggle 'c'
         assert_eq!(form.get_values().get("f"), Some(&"a c".to_string()));
+    }
+
+    #[test]
+    fn choose_option_selects_or_toggles_and_focuses_the_field() {
+        let mut form = InputForm::new();
+        let inputs = defs(vec![
+            (
+                "e",
+                InputDefinition::Detailed(InputSpec::Select {
+                    prompt: "E:".into(),
+                    options: vec!["a".into(), "b".into()],
+                    default: None,
+                }),
+            ),
+            (
+                "f",
+                InputDefinition::Detailed(InputSpec::MultiSelect {
+                    prompt: "F:".into(),
+                    options: vec!["x".into(), "y".into(), "z".into()],
+                    default: vec!["x".into()],
+                    required: false,
+                }),
+            ),
+        ]);
+        form.setup("t", &inputs, &["e".to_string(), "f".to_string()]);
+
+        form.choose_option(0, 1);
+        form.choose_option(1, 2);
+        form.choose_option(1, 0);
+        form.choose_option(1, 9); // out of range: ignored
+
+        let values = form.get_values();
+        assert_eq!(values.get("e"), Some(&"b".to_string()));
+        assert_eq!(values.get("f"), Some(&"z".to_string()));
+        assert_eq!(form.focused_index(), Some(1));
     }
 }

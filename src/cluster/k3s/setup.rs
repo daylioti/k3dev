@@ -365,6 +365,28 @@ impl K3sManager {
             .send(OutputLine::info("Waiting for cluster components..."))
             .await;
 
+        // No pod gets an address before the CNI agent is up, and a fresh
+        // cluster pulls its images first, so this outlasts the waits below.
+        if super::docker_host_tcp_url().is_none() {
+            let _ = output_tx
+                .send(OutputLine::info("Waiting for Cilium (pod network)..."))
+                .await;
+            let mut kube_ops =
+                KubeOps::with_context(self.config.kubeconfig.clone(), self.config.context.clone());
+            if !matches!(
+                kube_ops
+                    .wait_for_daemonset_ready("cilium", "kube-system", 300)
+                    .await,
+                Ok(true)
+            ) {
+                let _ = output_tx
+                    .send(OutputLine::warning(
+                        "Cilium not ready after 300s, continuing...",
+                    ))
+                    .await;
+            }
+        }
+
         // Wait for core deployments in parallel for faster startup
         // Note: metrics-server and servicelb are disabled
         // We create separate KubeOps instances to avoid borrow checker issues

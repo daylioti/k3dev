@@ -267,6 +267,39 @@ impl ConfigLoader {
     }
 }
 
+/// Parse a document holding `commands:` and optionally `placeholders:`, in the
+/// same form as the config file, such as one the cluster publishes. Its
+/// placeholders are resolved like the config file's; a name `overrides` also
+/// defines (the config file's placeholders) takes the value from there.
+pub fn parse_commands_document(
+    content: &str,
+    overrides: &HashMap<String, String>,
+) -> Result<Vec<CommandGroup>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Document {
+        #[serde(default)]
+        placeholders: HashMap<String, String>,
+        #[serde(default)]
+        commands: Vec<CommandGroup>,
+    }
+
+    let document: Document = serde_yml::from_str(content).context("Failed to parse commands")?;
+    let mut config = Config {
+        placeholders: document.placeholders,
+        commands: document.commands,
+        ..Default::default()
+    };
+    config
+        .placeholders
+        .extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+    let loader = ConfigLoader::new(None);
+    loader.resolve_placeholders(&mut config);
+    loader.validate(&config)?;
+    Ok(config.commands)
+}
+
 /// Expand ~ to home directory
 pub fn expand_home(path: &Path) -> Result<PathBuf> {
     let path_str = path.to_string_lossy();
@@ -340,4 +373,123 @@ pub fn get_exec_placeholders(exec: &ExecConfig) -> Vec<String> {
     }
 
     all_placeholders
+}
+
+/// Fill the `@name` input placeholders of an ExecConfig with the values the
+/// user entered, in every field `get_exec_placeholders` reads them from.
+pub fn substitute_exec_inputs(exec: &mut ExecConfig, values: &HashMap<String, String>) {
+    let subst = |s: &mut String| {
+        for (key, value) in values {
+            let pattern = format!("@{}", key);
+            *s = s.replace(&pattern, value);
+        }
+    };
+    match &mut exec.target {
+        ExecutionTarget::Host => {}
+        ExecutionTarget::Docker { container } => subst(container),
+        ExecutionTarget::Kubernetes {
+            namespace,
+            selector,
+            pod_name,
+            container,
+        } => {
+            subst(namespace);
+            subst(selector);
+            subst(pod_name);
+            subst(container);
+        }
+    }
+    subst(&mut exec.workdir);
+    subst(&mut exec.cmd);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substitute_exec_inputs_fills_target_workdir_and_cmd() {
+        let mut exec = ExecConfig {
+            target: ExecutionTarget::Kubernetes {
+                namespace: "@ns".into(),
+                selector: "app=@app".into(),
+                pod_name: String::new(),
+                container: "@ctr".into(),
+            },
+            workdir: "/srv/@app".into(),
+            cmd: "run @args".into(),
+            input: HashMap::new(),
+        };
+        let values: HashMap<String, String> = [
+            ("ns", "web"),
+            ("app", "shop"),
+            ("ctr", "php"),
+            ("args", "a b"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        substitute_exec_inputs(&mut exec, &values);
+
+        assert!(get_exec_placeholders(&exec).is_empty());
+        assert_eq!(exec.workdir, "/srv/shop");
+        assert_eq!(exec.cmd, "run a b");
+        let k = exec.target.as_kubernetes().unwrap();
+        assert_eq!(
+            (k.namespace, k.selector, k.container),
+            ("web", "app=shop", "php")
+        );
+    }
+
+    const DOCUMENT: &str = r#"
+placeholders:
+  app: "shop"
+  dir: "/srv"
+commands:
+  - name: "Shop"
+    commands:
+      - name: "Deploy @app"
+        exec:
+          target: { type: host }
+          workdir: "@dir"
+          cmd: "deploy @app @release"
+"#;
+
+    #[test]
+    fn commands_document_resolves_its_own_placeholders() {
+        let groups = parse_commands_document(DOCUMENT, &HashMap::new()).unwrap();
+        let entry = &groups[0].commands[0];
+        assert_eq!(entry.name, "Deploy shop");
+        let exec = entry.exec.as_ref().unwrap();
+        assert_eq!(exec.workdir, "/srv");
+        // Not defined anywhere: left for an input prompt
+        assert_eq!(exec.cmd, "deploy shop @release");
+    }
+
+    #[test]
+    fn config_file_placeholders_override_the_documents() {
+        let overrides = HashMap::from([("dir".to_string(), "/home/dev/shop".to_string())]);
+        let groups = parse_commands_document(DOCUMENT, &overrides).unwrap();
+        let exec = groups[0].commands[0].exec.as_ref().unwrap();
+        assert_eq!(exec.workdir, "/home/dev/shop");
+    }
+
+    #[test]
+    fn commands_document_is_validated_like_the_config_file() {
+        let missing_cmd = r#"
+commands:
+  - name: "Shop"
+    commands:
+      - name: "Broken"
+        exec: { target: { type: host }, cmd: "" }
+"#;
+        assert!(parse_commands_document(missing_cmd, &HashMap::new()).is_err());
+    }
+
+    #[test]
+    fn commands_document_rejects_unknown_sections() {
+        let typo = "command:\n  - name: \"Shop\"\n";
+        assert!(parse_commands_document(typo, &HashMap::new()).is_err());
+    }
 }

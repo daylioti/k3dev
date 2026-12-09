@@ -19,7 +19,15 @@
 //! Container creates that leave logging to the daemon are also switched to the
 //! json-file driver, the only one cri-dockerd can serve `kubectl logs` from.
 //!
-//! Usage: k3dev-criproxy --listen <path> --upstream <path> --cluster <name>
+//! With `--node`, `hostNetwork` pods join the network namespace of that
+//! container - the k3s server, which is the node - instead of the host's. On a
+//! real node "host network" *is* the node's namespace, and that is where the
+//! CNI agent has to run: it wires pod veths and loads its eBPF programs there.
+//! Left in the host's namespace, a CNI agent would rewire the developer's own
+//! machine. Inspect replies for those sandboxes still say `host`, so
+//! cri-dockerd keeps treating them as host-network pods.
+//!
+//! Usage: k3dev-criproxy --listen <path> --upstream <path> --cluster <name> [--node <container>]
 //!        k3dev-criproxy --version
 //!
 //! Each accepted connection carries exactly one HTTP/1.1 request: we force
@@ -36,7 +44,7 @@ use std::time::Duration;
 
 /// Proxy protocol version, printed by `--version` so the host side can detect
 /// an outdated binary baked into a prebuilt image and reinstall a fresh one.
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 
 /// Label stamped on created containers and matched on listings/events.
 const LABEL_KEY: &str = "k3dev.cluster";
@@ -54,8 +62,15 @@ const POD_LOG_OPTS: [(&str, &str); 2] = [("max-size", "10m"), ("max-file", "5")]
 /// be able to grow the buffer without bound.
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 
+/// Docker label cri-dockerd puts on every container it creates, naming its role.
+const CONTAINER_TYPE_LABEL: &str = "io.kubernetes.docker.type";
+
+/// `CONTAINER_TYPE_LABEL` value of a pod's sandbox (pause) container.
+const SANDBOX_TYPE: &str = "podsandbox";
+
 /// Bodies larger than this are forwarded untouched instead of being buffered
-/// for rewriting. Container-create bodies are a few KiB at most.
+/// for rewriting. Container-create bodies are a few KiB at most, inspect
+/// replies tens of KiB.
 const MAX_REWRITE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Read timeout for the request head (and the create body). Cleared before the
@@ -92,7 +107,7 @@ fn main() {
 
 fn usage() {
     eprintln!(
-        "usage: k3dev-criproxy --listen <path> --upstream <path> --cluster <name>\n       k3dev-criproxy --version"
+        "usage: k3dev-criproxy --listen <path> --upstream <path> --cluster <name> [--node <container>]\n       k3dev-criproxy --version"
     );
 }
 
@@ -100,14 +115,17 @@ struct Config {
     listen: String,
     upstream: String,
     cluster: String,
+    /// Container whose network namespace `hostNetwork` pods join.
+    node: Option<String>,
 }
 
-/// Parse `--listen`/`--upstream`/`--cluster`. All three are required and must
-/// be non-empty; anything else is a usage error.
+/// Parse `--listen`/`--upstream`/`--cluster`, all required, and the optional
+/// `--node`. Values must be non-empty; anything else is a usage error.
 fn parse_args(args: &[String]) -> Option<Config> {
     let mut listen = None;
     let mut upstream = None;
     let mut cluster = None;
+    let mut node = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -115,6 +133,7 @@ fn parse_args(args: &[String]) -> Option<Config> {
             "--listen" => &mut listen,
             "--upstream" => &mut upstream,
             "--cluster" => &mut cluster,
+            "--node" => &mut node,
             _ => return None,
         };
         let value = args.get(i + 1)?;
@@ -129,6 +148,7 @@ fn parse_args(args: &[String]) -> Option<Config> {
         listen: listen?,
         upstream: upstream?,
         cluster: cluster?,
+        node,
     })
 }
 
@@ -145,10 +165,11 @@ fn run(cfg: &Config) -> io::Result<()> {
     std::fs::set_permissions(&cfg.listen, std::fs::Permissions::from_mode(0o666))?;
 
     log!(
-        "listening on {} -> {} (cluster {})",
+        "listening on {} -> {} (cluster {}, node {})",
         cfg.listen,
         cfg.upstream,
-        cfg.cluster
+        cfg.cluster,
+        cfg.node.as_deref().unwrap_or("-")
     );
 
     for conn in listener.incoming() {
@@ -156,10 +177,12 @@ fn run(cfg: &Config) -> io::Result<()> {
             Ok(client) => {
                 let upstream = cfg.upstream.clone();
                 let cluster = cfg.cluster.clone();
+                let node = cfg.node.clone();
                 // One thread per connection; a panic here unwinds this thread
                 // only and the accept loop keeps going.
                 if let Err(e) = std::thread::Builder::new().spawn(move || {
-                    if let Err(e) = handle_connection(client, &upstream, &cluster) {
+                    if let Err(e) = handle_connection(client, &upstream, &cluster, node.as_deref())
+                    {
                         log!("connection failed: {}", e);
                     }
                 }) {
@@ -175,20 +198,44 @@ fn run(cfg: &Config) -> io::Result<()> {
 
 // --- Connection handling ---
 
-fn handle_connection(mut client: UnixStream, upstream_path: &str, cluster: &str) -> io::Result<()> {
+fn handle_connection(
+    mut client: UnixStream,
+    upstream_path: &str,
+    cluster: &str,
+    node: Option<&str>,
+) -> io::Result<()> {
     let _ = client.set_read_timeout(Some(HEAD_TIMEOUT));
 
     let (buf, head_end) = read_head(&mut client)?;
-    let request = build_request(&mut client, &buf, head_end, cluster)?;
+    let request = build_request(&mut client, &buf, head_end, cluster, node)?;
 
     // No timeouts past this point: /events and log follow stay open for hours.
     let _ = client.set_read_timeout(None);
 
     let mut upstream = UnixStream::connect(upstream_path)?;
-    upstream.write_all(&request)?;
+    upstream.write_all(&request.bytes)?;
     upstream.flush()?;
 
+    if request.inspect {
+        return relay_inspect(client, upstream);
+    }
     splice(client, upstream)
+}
+
+/// A request ready to send upstream.
+struct Request {
+    bytes: Vec<u8>,
+    /// A container inspect whose reply may need `restore_host_network_mode`.
+    inspect: bool,
+}
+
+impl Request {
+    fn forward(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            inspect: false,
+        }
+    }
 }
 
 /// Read bytes until the end of the request head (`\r\n\r\n`). Returns the whole
@@ -234,21 +281,22 @@ fn build_request(
     buf: &[u8],
     head_end: usize,
     cluster: &str,
-) -> io::Result<Vec<u8>> {
+    node: Option<&str>,
+) -> io::Result<Request> {
     let rest = &buf[head_end..];
 
     let head = match std::str::from_utf8(&buf[..head_end]) {
         Ok(h) => h,
         Err(_) => {
             log!("request head is not valid UTF-8, forwarding verbatim");
-            return Ok(buf.to_vec());
+            return Ok(Request::forward(buf.to_vec()));
         }
     };
     let (line, headers) = match parse_head(head) {
         Some(parsed) => parsed,
         None => {
             log!("malformed request head, forwarding verbatim");
-            return Ok(buf.to_vec());
+            return Ok(Request::forward(buf.to_vec()));
         }
     };
 
@@ -257,14 +305,15 @@ fn build_request(
     let target = fields.next().unwrap_or_default();
     if method.is_empty() || target.is_empty() {
         log!("malformed request line, forwarding verbatim");
-        return Ok(buf.to_vec());
+        return Ok(Request::forward(buf.to_vec()));
     }
     let path = target.split('?').next().unwrap_or(target);
 
-    // Rule 1: stamp the cluster label onto created containers, and give them a
-    // log driver kubelet can read.
+    // Rule 1: stamp the cluster label onto created containers, give them a
+    // log driver kubelet can read, and move host-network sandboxes into the
+    // node's network namespace.
     if method.eq_ignore_ascii_case("POST") && path_matches(path, "/containers/create") {
-        return rewrite_create(client, &line, &headers, rest, cluster);
+        return rewrite_create(client, &line, &headers, rest, cluster, node).map(Request::forward);
     }
 
     // Rule 2: constrain listings and the event stream to this cluster.
@@ -277,13 +326,20 @@ fn build_request(
         let new_line = format!("{} {} {}", method, new_target, version);
         let mut out = render_head(&new_line, &headers, None);
         out.extend_from_slice(rest);
-        return Ok(out);
+        return Ok(Request::forward(out));
     }
 
     // Rule 3: everything else goes through untouched (bar `Connection: close`).
+    // A container inspect may get its reply rewritten (see relay_inspect);
+    // only sandboxes moved by Rule 1 can need that, so only with `--node`.
     let mut out = render_head(&line, &headers, None);
     out.extend_from_slice(rest);
-    Ok(out)
+    Ok(Request {
+        bytes: out,
+        inspect: node.is_some()
+            && method.eq_ignore_ascii_case("GET")
+            && is_inspect_path(path),
+    })
 }
 
 /// `POST /containers/create`: buffer the body, rewrite it, re-emit.
@@ -293,6 +349,7 @@ fn rewrite_create(
     headers: &[String],
     rest: &[u8],
     cluster: &str,
+    node: Option<&str>,
 ) -> io::Result<Vec<u8>> {
     let verbatim = |reason: &str| {
         log!("{}: forwarding container create unmodified", reason);
@@ -320,7 +377,7 @@ fn rewrite_create(
 
     let (body, leftover) = read_body(client, rest, len)?;
 
-    let mut out = match rewrite_create_body(&body, cluster) {
+    let mut out = match rewrite_create_body(&body, cluster, node) {
         Some(new_body) => {
             let mut out = render_head(line, headers, Some(new_body.len()));
             out.extend_from_slice(&new_body);
@@ -408,6 +465,89 @@ fn pump(mut from: UnixStream, mut to: UnixStream) {
     let _ = from.shutdown(Shutdown::Read);
 }
 
+/// Relay a container inspect reply, rewriting it with
+/// `restore_host_network_mode` when it describes a sandbox moved into the
+/// node's network namespace.
+///
+/// The request was sent with `Connection: close`, so the reply ends at EOF.
+/// It is buffered up to `MAX_REWRITE_BODY_BYTES`; a longer one, an error
+/// status or anything unparsable is passed through byte for byte.
+fn relay_inspect(mut client: UnixStream, upstream: UnixStream) -> io::Result<()> {
+    let mut reply = Vec::with_capacity(16 * 1024);
+    let limit = (MAX_REWRITE_BODY_BYTES + MAX_HEAD_BYTES) as u64;
+    (&upstream).take(limit).read_to_end(&mut reply)?;
+
+    if reply.len() as u64 >= limit {
+        client.write_all(&reply)?;
+        return splice(client, upstream);
+    }
+
+    let out = rewrite_inspect_reply(&reply).unwrap_or(reply);
+    client.write_all(&out)?;
+    client.flush()?;
+    let _ = client.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+/// The rewritten reply, or `None` when it should be relayed unchanged.
+fn rewrite_inspect_reply(reply: &[u8]) -> Option<Vec<u8>> {
+    let head_end = find(reply, b"\r\n\r\n")? + 4;
+    let head = std::str::from_utf8(&reply[..head_end]).ok()?;
+    let (status, headers) = parse_head(head)?;
+    if status.split(' ').nth(1) != Some("200") {
+        return None;
+    }
+
+    let raw = &reply[head_end..];
+    let chunked = header_value(&headers, "transfer-encoding").is_some_and(|v| {
+        v.split(',')
+            .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+    });
+    let body = if chunked {
+        dechunk(raw)?
+    } else {
+        match header_value(&headers, "content-length") {
+            Some(len) => raw.get(..len.trim().parse::<usize>().ok()?)?.to_vec(),
+            None => raw.to_vec(),
+        }
+    };
+
+    let mut json = parse_json(&body)?;
+    let Json::Obj(fields) = &mut json else {
+        return None;
+    };
+    if !restore_host_network_mode(fields) {
+        return None;
+    }
+
+    let new_body = serialize(&json).into_bytes();
+    let kept: Vec<String> = headers
+        .into_iter()
+        .filter(|h| !header_name(h).eq_ignore_ascii_case("transfer-encoding"))
+        .collect();
+    let mut out = render_head(&status, &kept, Some(new_body.len()));
+    out.extend_from_slice(&new_body);
+    Some(out)
+}
+
+/// Decode a complete `Transfer-Encoding: chunked` body. `None` when it is
+/// truncated or malformed.
+fn dechunk(mut raw: &[u8]) -> Option<Vec<u8>> {
+    let mut body = Vec::with_capacity(raw.len());
+    loop {
+        let line_end = find(raw, b"\r\n")?;
+        let size_line = std::str::from_utf8(&raw[..line_end]).ok()?;
+        let size_hex = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(size_hex, 16).ok()?;
+        raw = &raw[line_end + 2..];
+        if size == 0 {
+            return Some(body);
+        }
+        body.extend_from_slice(raw.get(..size)?);
+        raw = raw.get(size..)?.strip_prefix(b"\r\n")?;
+    }
+}
+
 // --- HTTP head handling ---
 
 /// Split a request head into its request line and raw header lines.
@@ -485,6 +625,23 @@ fn path_matches(path: &str, endpoint: &str) -> bool {
     !version.is_empty()
         && version.chars().all(|c| c.is_ascii_digit() || c == '.')
         && &rest[slash..] == endpoint
+}
+
+/// Whether `path` is a single-container inspect, `/containers/{id}/json`,
+/// with or without an API version prefix.
+fn is_inspect_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let mut parts: Vec<&str> = rest.split('/').collect();
+    if parts.first().is_some_and(|v| {
+        v.len() > 1
+            && v.starts_with('v')
+            && v[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+    }) {
+        parts.remove(0);
+    }
+    matches!(parts.as_slice(), ["containers", id, "json"] if !id.is_empty())
 }
 
 // --- Query string / filters ---
@@ -658,9 +815,10 @@ enum Json {
     Obj(Vec<(String, Json)>),
 }
 
-/// Apply the container-create rules to a request body: stamp the cluster label
-/// and default the log driver. Returns `None` if the body is not a JSON object.
-fn rewrite_create_body(body: &[u8], cluster: &str) -> Option<Vec<u8>> {
+/// Apply the container-create rules to a request body: stamp the cluster label,
+/// default the log driver and, given a node, move a host-network sandbox into
+/// its network namespace. Returns `None` if the body is not a JSON object.
+fn rewrite_create_body(body: &[u8], cluster: &str, node: Option<&str>) -> Option<Vec<u8>> {
     let mut json = parse_json(body)?;
     let Json::Obj(fields) = &mut json else {
         return None;
@@ -668,8 +826,101 @@ fn rewrite_create_body(body: &[u8], cluster: &str) -> Option<Vec<u8>> {
 
     insert_label(fields, LABEL_KEY, cluster);
     default_log_config(fields);
+    if let Some(node) = node {
+        join_node_network(fields, node);
+    }
 
     Some(serialize(&json).into_bytes())
+}
+
+/// Move a container created with `NetworkMode: host` into the network
+/// namespace of the `node` container.
+///
+/// Only a host-network pod's sandbox is created that way; its app containers
+/// join the sandbox, so they follow. Docker refuses a `container:` network
+/// mode next to any setting that belongs to a container's own network stack,
+/// so those are dropped - with a host network they were no-ops anyway.
+fn join_node_network(fields: &mut Vec<(String, Json)>, node: &str) {
+    let Some(Json::Obj(host_config)) = fields
+        .iter_mut()
+        .find(|(k, _)| k == "HostConfig")
+        .map(|(_, v)| v)
+    else {
+        return;
+    };
+    let Some((_, mode)) = host_config.iter_mut().find(|(k, _)| k == "NetworkMode") else {
+        return;
+    };
+    if !matches!(mode, Json::Str(m) if m == "host") {
+        return;
+    }
+
+    *mode = Json::Str(format!("container:{}", node));
+    host_config.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "PortBindings" | "PublishAllPorts" | "Dns" | "DnsSearch" | "DnsOptions" | "ExtraHosts"
+                | "Links"
+        )
+    });
+    fields.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "Hostname" | "Domainname" | "ExposedPorts" | "MacAddress" | "NetworkingConfig"
+        )
+    });
+}
+
+/// Undo `join_node_network` in an inspect reply: report the sandbox's
+/// network mode as `host` again and hide its resolv.conf. Returns whether
+/// anything changed.
+///
+/// cri-dockerd decides from this mode whether a sandbox is host-network. Told
+/// otherwise it would run CNI teardown against the node's own namespace when
+/// the pod stops. The resolv.conf a `container:` network mode reports is the
+/// node container's own, and cri-dockerd rewrites the sandbox's resolv.conf
+/// with the pod's DNS settings, which would overwrite the node's resolver; it
+/// skips that step when the path is empty, so the pod keeps the node's.
+///
+/// A sandbox never joins another container's network on its own, so a
+/// `container:` mode on one can only come from `join_node_network`.
+fn restore_host_network_mode(fields: &mut [(String, Json)]) -> bool {
+    let is_sandbox = fields.iter().any(|(k, v)| {
+        k == "Config"
+            && matches!(v, Json::Obj(config) if config.iter().any(|(k, v)| {
+                k == "Labels"
+                    && matches!(v, Json::Obj(labels) if labels.iter().any(|(k, v)| {
+                        k == CONTAINER_TYPE_LABEL && matches!(v, Json::Str(t) if t == SANDBOX_TYPE)
+                    }))
+            }))
+    });
+    if !is_sandbox {
+        return false;
+    }
+
+    let mut changed = false;
+    for (key, value) in fields.iter_mut() {
+        if key != "HostConfig" {
+            continue;
+        }
+        let Json::Obj(host_config) = value else {
+            return false;
+        };
+        for (k, v) in host_config.iter_mut() {
+            if k == "NetworkMode" && matches!(v, Json::Str(m) if m.starts_with("container:")) {
+                *v = Json::Str("host".to_string());
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        for (key, value) in fields.iter_mut() {
+            if key == "ResolvConfPath" {
+                *value = Json::Str(String::new());
+            }
+        }
+    }
+    changed
 }
 
 /// Add `key: value` to the top-level `Labels` object, creating `Labels` when
@@ -1157,6 +1408,7 @@ mod tests {
         let out = rewrite_create_body(
             br#"{"Image":"nginx","Labels":null,"HostConfig":{"LogConfig":{"Type":"","Config":null}}}"#,
             "alpha",
+            None,
         )
         .expect("rewritten");
         assert_eq!(
@@ -1170,10 +1422,147 @@ mod tests {
 
     #[test]
     fn refuses_bodies_that_are_not_objects() {
-        assert!(rewrite_create_body(b"[1,2]", "alpha").is_none());
-        assert!(rewrite_create_body(b"not json", "alpha").is_none());
-        assert!(rewrite_create_body(br#"{"a":1"#, "alpha").is_none());
-        assert!(rewrite_create_body(br#"{"a":1} trailing"#, "alpha").is_none());
+        assert!(rewrite_create_body(b"[1,2]", "alpha", None).is_none());
+        assert!(rewrite_create_body(b"not json", "alpha", None).is_none());
+        assert!(rewrite_create_body(br#"{"a":1"#, "alpha", None).is_none());
+        assert!(rewrite_create_body(br#"{"a":1} trailing"#, "alpha", None).is_none());
+    }
+
+    // --- hostNetwork pods ---
+
+    const HOST_SANDBOX: &str = r#"{"Hostname":"","ExposedPorts":{"4244/tcp":{}},"Labels":{"io.kubernetes.docker.type":"podsandbox"},"HostConfig":{"NetworkMode":"host","PortBindings":{"4244/tcp":[{"HostPort":"4244"}]},"IpcMode":"host","Dns":null},"NetworkingConfig":null}"#;
+
+    #[test]
+    fn parses_the_optional_node() {
+        let mut args = vec![
+            s("--listen"),
+            s("/a.sock"),
+            s("--upstream"),
+            s("/b.sock"),
+            s("--cluster"),
+            s("alpha"),
+        ];
+        assert_eq!(parse_args(&args).expect("valid").node, None);
+        args.extend([s("--node"), s("alpha-server")]);
+        assert_eq!(
+            parse_args(&args).expect("valid").node.as_deref(),
+            Some("alpha-server")
+        );
+        args.push(s("--node"));
+        assert!(parse_args(&args).is_none());
+    }
+
+    #[test]
+    fn moves_a_host_network_sandbox_into_the_node() {
+        assert_eq!(
+            apply(HOST_SANDBOX, |f| join_node_network(f, "alpha-server")),
+            r#"{"Labels":{"io.kubernetes.docker.type":"podsandbox"},"HostConfig":{"NetworkMode":"container:alpha-server","IpcMode":"host"}}"#
+        );
+    }
+
+    #[test]
+    fn leaves_other_network_modes_alone() {
+        for body in [
+            r#"{"Hostname":"web","HostConfig":{"NetworkMode":"none","Dns":["1.1.1.1"]}}"#,
+            r#"{"HostConfig":{"NetworkMode":"container:abc","UTSMode":"host"}}"#,
+            r#"{"HostConfig":{"PortBindings":null}}"#,
+            r#"{"HostConfig":null}"#,
+        ] {
+            assert_eq!(apply(body, |f| join_node_network(f, "alpha-server")), body);
+        }
+    }
+
+    #[test]
+    fn rewrites_host_network_only_with_a_node() {
+        let without = rewrite_create_body(HOST_SANDBOX.as_bytes(), "alpha", None).unwrap();
+        assert!(String::from_utf8(without).unwrap().contains(r#""NetworkMode":"host""#));
+        let with =
+            rewrite_create_body(HOST_SANDBOX.as_bytes(), "alpha", Some("alpha-server")).unwrap();
+        let with = String::from_utf8(with).unwrap();
+        assert!(with.contains(r#""NetworkMode":"container:alpha-server""#));
+        assert!(with.contains(r#""k3dev.cluster":"alpha""#));
+    }
+
+    const MOVED_SANDBOX: &str = r#"{"Id":"abc","ResolvConfPath":"/var/lib/docker/containers/node/resolv.conf","HostConfig":{"NetworkMode":"container:alpha-server"},"Config":{"Labels":{"io.kubernetes.docker.type":"podsandbox"}}}"#;
+    const RESTORED_SANDBOX: &str = r#"{"Id":"abc","ResolvConfPath":"","HostConfig":{"NetworkMode":"host"},"Config":{"Labels":{"io.kubernetes.docker.type":"podsandbox"}}}"#;
+
+    #[test]
+    fn reports_a_moved_sandbox_as_host_network() {
+        let mut changed = false;
+        let out = apply(MOVED_SANDBOX, |f| changed = restore_host_network_mode(f));
+        assert!(changed);
+        assert_eq!(out, RESTORED_SANDBOX);
+    }
+
+    #[test]
+    fn leaves_app_containers_and_pod_network_sandboxes_alone() {
+        for body in [
+            // An app container joins its sandbox; that is not a moved sandbox.
+            r#"{"ResolvConfPath":"/r","HostConfig":{"NetworkMode":"container:abc"},"Config":{"Labels":{"io.kubernetes.docker.type":"container"}}}"#,
+            r#"{"ResolvConfPath":"/r","HostConfig":{"NetworkMode":"none"},"Config":{"Labels":{"io.kubernetes.docker.type":"podsandbox"}}}"#,
+            r#"{"ResolvConfPath":"/r","HostConfig":{"NetworkMode":"container:abc"},"Config":{"Labels":null}}"#,
+        ] {
+            let mut changed = true;
+            assert_eq!(apply(body, |f| changed = restore_host_network_mode(f)), body);
+            assert!(!changed);
+        }
+    }
+
+    #[test]
+    fn recognizes_inspect_paths() {
+        assert!(is_inspect_path("/containers/abc/json"));
+        assert!(is_inspect_path("/v1.51/containers/abc/json"));
+        assert!(!is_inspect_path("/containers/json"));
+        assert!(!is_inspect_path("/v1.51/containers/json"));
+        assert!(!is_inspect_path("/containers/abc/logs"));
+        assert!(!is_inspect_path("/containers//json"));
+        assert!(!is_inspect_path("/images/abc/json"));
+    }
+
+    fn reply(headers: &str, body: &str) -> Vec<u8> {
+        format!("HTTP/1.1 200 OK\r\n{}\r\n{}", headers, body).into_bytes()
+    }
+
+    #[test]
+    fn rewrites_inspect_replies_with_either_framing() {
+        let expected = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            RESTORED_SANDBOX.len(),
+            RESTORED_SANDBOX
+        );
+
+        let sized = reply(
+            &format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                MOVED_SANDBOX.len()
+            ),
+            MOVED_SANDBOX,
+        );
+        assert_eq!(
+            String::from_utf8(rewrite_inspect_reply(&sized).unwrap()).unwrap(),
+            expected
+        );
+
+        let (a, b) = MOVED_SANDBOX.split_at(20);
+        let chunked = reply(
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n",
+            &format!("{:x}\r\n{}\r\n{:X};ext=1\r\n{}\r\n0\r\n\r\n", a.len(), a, b.len(), b),
+        );
+        assert_eq!(
+            String::from_utf8(rewrite_inspect_reply(&chunked).unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn relays_other_inspect_replies_unchanged() {
+        let other = r#"{"HostConfig":{"NetworkMode":"bridge"},"Config":{"Labels":{}}}"#;
+        assert!(rewrite_inspect_reply(&reply("Content-Length: 61\r\n", other)).is_none());
+        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+        assert!(rewrite_inspect_reply(&not_found).is_none());
+        // Truncated chunked body
+        let truncated = reply("Transfer-Encoding: chunked\r\n", "ff\r\n{\"Id\"");
+        assert!(rewrite_inspect_reply(&truncated).is_none());
     }
 
     // --- JSON round trip ---

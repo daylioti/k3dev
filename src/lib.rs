@@ -5,9 +5,12 @@ pub mod cli;
 pub mod cluster;
 pub mod commands;
 pub mod config;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 pub mod hooks;
 pub mod k8s;
 pub mod keybindings;
 pub mod logging;
+pub mod traffic;
 pub mod tty;
 pub mod ui;

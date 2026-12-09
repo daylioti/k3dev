@@ -349,10 +349,24 @@ impl Menu {
 
     /// Build menu from config
     pub fn build_from_config(&mut self, config: &Config) {
-        self.items = config.commands.clone();
+        self.set_commands(config.commands.clone());
+    }
 
-        // Initialize expanded state - all groups start expanded
-        self.expanded = vec![true; self.items.len()];
+    /// Replace the command tree. Groups start expanded, except those a group
+    /// of the same name was collapsed in before.
+    pub fn set_commands(&mut self, groups: Vec<CommandGroup>) {
+        let collapsed: HashSet<&str> = self
+            .items
+            .iter()
+            .zip(&self.expanded)
+            .filter(|(_, expanded)| !**expanded)
+            .map(|(group, _)| group.name.as_str())
+            .collect();
+        self.expanded = groups
+            .iter()
+            .map(|g| !collapsed.contains(g.name.as_str()))
+            .collect();
+        self.items = groups;
 
         self.rebuild_flat_items();
     }

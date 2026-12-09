@@ -258,6 +258,25 @@ impl ClusterConfig {
         )
     }
 
+    /// Cilium agent state directory: its API socket, which the CNI plugin dials,
+    /// and per-endpoint state. The agent is a pod on the host daemon while the
+    /// plugin runs inside the server container, so the directory sits under
+    /// Docker's data root, which both see at the same path.
+    pub fn cilium_run_dir(&self, docker_root: &str) -> String {
+        format!(
+            "{}/cilium-{}",
+            docker_root.trim_end_matches('/'),
+            self.cluster_name
+        )
+    }
+
+    /// bpffs mount that holds this cluster's pinned eBPF maps. Every cluster's
+    /// agent sees the host's /sys/fs/bpf, so a shared pin root would hand one
+    /// cluster another's maps; each gets its own bpffs instance below it.
+    pub fn cilium_bpf_root(&self) -> String {
+        format!("/sys/fs/bpf/k3dev-{}", self.cluster_name)
+    }
+
     /// Kubelet cgroup root. Kubelet reconciles away pod cgroups it does not
     /// recognize, so each cluster needs its own subtree of the host hierarchy.
     pub fn cgroup_root(&self) -> String {

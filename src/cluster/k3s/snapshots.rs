@@ -81,8 +81,10 @@ impl K3sManager {
         hasher.update(b"--docker");
         hasher.update(b"--disable=metrics-server");
         hasher.update(b"--disable=servicelb");
+        // A snapshot carries the Cilium manifest it was created with
+        hasher.update(crate::cluster::cilium::helm_chart(config, docker_root).as_bytes());
         let result = hasher.finalize();
-        format!("{:x}", result)[..8].to_string()
+        result[..4].iter().map(|b| format!("{:02x}", b)).collect()
     }
 
     /// Create a snapshot of the current running cluster
@@ -293,15 +295,11 @@ impl K3sManager {
                  nsenter --mount=/proc/1/ns/mnt modprobe br_netfilter 2>/dev/null || true && \
                  sysctl -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true && \
                  mkdir -p /run/k3s {cgroup_path} && \
-                 {proxy}{server}",
+                 {prologue}{server}",
                 rancher = Self::RANCHER_DATA_PATH,
                 pv = pv_storage_path,
                 cgroup_path = self.config.cgroup_root_path(),
-                proxy = if use_proxy {
-                    Self::criproxy_prologue(&self.config)
-                } else {
-                    String::new()
-                },
+                prologue = Self::server_prologue(&self.config, &docker_root, use_proxy),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
             ),
         ];

@@ -11,8 +11,10 @@ use crate::cluster::{
     ClusterManager, ClusterStatus, DockerManager, IngressHealthChecker, IngressManager,
     PortForwardDetector, ROUTER_CONTAINER,
 };
-use crate::commands::{capture_exec, check_visible, strip_ansi, trim_output};
-use crate::config::{ExecutionTarget, VisibleCheck};
+use crate::commands::{
+    capture_exec, check_visible, strip_ansi, trim_output, watch_cluster_commands, ClusterCommands,
+};
+use crate::config::{merge_command_groups, ExecutionTarget, VisibleCheck};
 use crate::k8s::K8sClient;
 
 use super::messages::{InfoBlockResult, InfoBlockStatus};
@@ -558,6 +560,7 @@ impl App {
         let k8s_client = self.k8s_client.clone();
         let message_tx = self.message_tx.clone();
         let cluster_config = Arc::clone(&self.cluster_config);
+        let generation = self.visibility_generation;
 
         tokio::spawn(async move {
             // Build a DockerManager on-demand for checks that need it (mirrors
@@ -578,7 +581,12 @@ impl App {
                     Err(e) => (false, Some(e.to_string())),
                 };
             let _ = message_tx
-                .send(AppMessage::VisibilityUpdated { id, visible, error })
+                .send(AppMessage::VisibilityUpdated {
+                    generation,
+                    id,
+                    visible,
+                    error,
+                })
                 .await;
         });
     }
@@ -630,6 +638,81 @@ impl App {
                 .send(AppMessage::InfoBlockUpdated { index, result })
                 .await;
         });
+    }
+
+    /// Start following the ConfigMaps the cluster publishes commands in, unless
+    /// already following them or turned off in the config.
+    pub(super) fn ensure_cluster_commands_watch(&mut self) {
+        if self.cluster_commands_watch.is_some()
+            || !self.config.cluster_commands.enabled
+            || !self.cluster_is_running()
+        {
+            return;
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.cluster_commands_watch = Some(cancel.clone().drop_guard());
+        self.cluster_commands_session += 1;
+        let session = self.cluster_commands_session;
+        let settings = self.config.cluster_commands.clone();
+        let placeholders = self.config.placeholders.clone();
+        let config = Arc::clone(&self.cluster_config);
+        let message_tx = self.message_tx.clone();
+
+        tokio::spawn(async move {
+            // A client of its own for this run of the cluster: one made before
+            // the cluster was re-created would present its old credentials
+            let client = loop {
+                match K8sClient::new(config.kubeconfig.as_deref(), config.context.as_deref()).await
+                {
+                    Ok(client) => break client,
+                    Err(e) => tracing::warn!("Cluster commands: cannot connect: {:#}", e),
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let watch =
+                watch_cluster_commands(client.client().clone(), settings, placeholders, tx, cancel);
+            let forward = async move {
+                while let Some(commands) = rx.recv().await {
+                    let message = AppMessage::ClusterCommandsLoaded { session, commands };
+                    if message_tx.send(message).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(watch, forward);
+        });
+    }
+
+    /// Stop following the cluster's ConfigMaps and drop their commands: they
+    /// come back with the cluster.
+    pub(super) fn stop_cluster_commands_watch(&mut self) {
+        // Dropping the guard cancels the watch
+        self.cluster_commands_watch = None;
+        self.cluster_commands_session += 1;
+        if self.has_cluster_commands {
+            self.has_cluster_commands = false;
+            self.set_commands(self.file_commands.clone());
+        }
+    }
+
+    /// Merge a fresh set of cluster commands into the config file's.
+    pub(super) fn apply_cluster_commands(&mut self, commands: ClusterCommands) {
+        for error in &commands.errors {
+            tracing::warn!("Cluster commands: {}", error);
+            self.output
+                .add_warning(format!("Cluster commands: {}", error));
+        }
+        if commands.groups.is_empty() && !self.has_cluster_commands {
+            return;
+        }
+        self.has_cluster_commands = !commands.groups.is_empty();
+        let mut groups = self.file_commands.clone();
+        merge_command_groups(&mut groups, commands.groups);
+        self.set_commands(groups);
     }
 
     /// One-shot check at startup: fetch the latest GitHub release and, if it is
