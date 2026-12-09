@@ -231,6 +231,19 @@ impl App {
             return;
         }
 
+        // Handle service map overlay mode (modal)
+        if self.mode == AppMode::ServiceMap {
+            match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.close_service_map(),
+                KeyCode::Up | KeyCode::Char('k') => self.service_map.select_prev(),
+                KeyCode::Down | KeyCode::Char('j') => self.service_map.select_next(),
+                KeyCode::Char('n') => self.service_map.toggle_host(),
+                _ if action == KeyAction::ServiceMap => self.close_service_map(),
+                _ => {}
+            }
+            return;
+        }
+
         // Don't handle other keys while executing
         if self.is_executing {
             return;
@@ -470,6 +483,9 @@ impl App {
             }
             KeyAction::SwitchCluster => {
                 self.open_cluster_switcher();
+            }
+            KeyAction::ServiceMap => {
+                self.open_service_map();
             }
             KeyAction::MoveUp => {
                 for _ in 0..count {

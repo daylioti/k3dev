@@ -17,6 +17,16 @@ This document provides a quick reference for all k3dev keyboard shortcuts.
 | `:` | Open command palette |
 | `H` | Update /etc/hosts with ingress entries |
 | `c` | Switch to another cluster |
+| `g` | Open the service map (traffic between workloads) |
+
+### Service Map
+
+| Key | Action |
+|-----|--------|
+| `j` / `Down` | Select the next pair |
+| `k` / `Up` | Select the previous pair |
+| `n` | Show / hide the node's own traffic (probes, API server) |
+| `Esc` / `q` / `g` | Close the map |
 
 ### Navigation
 
@@ -115,6 +125,7 @@ Supported modifiers:
 | `command_palette` | `:` | Open command palette |
 | `update_hosts` | `H` | Update /etc/hosts file |
 | `switch_cluster` | `c` | Open the cluster switcher |
+| `service_map` | `g` | Open the service map |
 | `cancel` | `Ctrl+c` | Cancel running operation |
 | `move_up` | `k` | Navigate up |
 | `move_down` | `j` | Navigate down |

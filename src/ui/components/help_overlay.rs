@@ -129,6 +129,10 @@ impl HelpOverlay {
                         get_binding(&KeyAction::SwitchCluster, "c"),
                         "Switch cluster".to_string(),
                     ),
+                    (
+                        get_binding(&KeyAction::ServiceMap, "g"),
+                        "Service map (traffic between pods)".to_string(),
+                    ),
                     ("/".to_string(), "Search/filter menu".to_string()),
                     (
                         get_binding(&KeyAction::Help, "?"),

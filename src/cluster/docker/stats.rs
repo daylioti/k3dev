@@ -3,7 +3,7 @@
 //! This module provides container resource monitoring:
 //! - Aggregated cluster resource stats
 //! - Per-pod stats using cgroups v2
-//! - CPU delta calculation with spike detection
+//! - CPU delta calculation from cumulative usage counters
 
 use anyhow::{Context, Result};
 use bollard::query_parameters::InspectContainerOptions;
@@ -20,15 +20,9 @@ use super::DockerManager;
 /// Readings with smaller deltas are too noisy and will use the previous value
 const MIN_CPU_SAMPLE_DELTA_USEC: f64 = 100_000.0; // 100ms
 
-/// Maximum reasonable CPU percentage (64 cores worth)
-/// Higher values are likely measurement errors
-const MAX_CPU_PERCENT: f64 = 6400.0;
-
-/// Spike detection threshold - if CPU jumps by more than this in one reading, it's suspicious
-const CPU_SPIKE_THRESHOLD_PERCENT: f64 = 300.0;
-
-/// Minimum CPU percentage to consider a spike suspicious (low values jumping around is normal)
-const CPU_SPIKE_MIN_VALUE_PERCENT: f64 = 500.0;
+/// CPU baselines not refreshed for this long belong to containers that are
+/// gone (or to a cluster no longer polled) and are dropped
+const CPU_CACHE_TTL_USEC: u64 = 5 * 60 * 1_000_000;
 
 /// Millicores per core for CPU limit calculations
 const MILLICORES_PER_CORE: f64 = 1000.0;
@@ -40,7 +34,8 @@ struct CachedCpuStats {
     usage_usec: u64,
     /// Timestamp when this was recorded (for delta calculation)
     timestamp_usec: u64,
-    /// Previous CPU percentage (for spike detection/smoothing)
+    /// CPU percentage computed at that sample, reported again when the next
+    /// sample arrives too soon to measure on its own
     prev_cpu_percent: f64,
 }
 
@@ -95,14 +90,8 @@ impl DockerManager {
             return Ok(Vec::new());
         }
 
-        // Get current timestamp for CPU delta calculation
-        let now_usec = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_micros() as u64)
-            .unwrap_or(0);
-
         // Get number of CPUs for percentage calculation
-        let num_cpus = num_cpus::get() as f64;
+        let num_cpus = self.daemon_cpus().await;
 
         // Get full container IDs and their cgroup paths
         let mut pod_stats: HashMap<String, ContainerStats> = HashMap::new();
@@ -120,6 +109,14 @@ impl DockerManager {
                 Some(p) => p,
                 None => continue,
             };
+
+            // Timestamp each container's read itself: the Docker lookups above
+            // take variable time, and a shared timestamp would put that jitter
+            // into the CPU delta.
+            let now_usec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
 
             // Read stats from cgroups (very fast - just file reads)
             let (cpu_percent, cpu_limit_millicores, memory_used_mb, memory_limit_mb) =
@@ -169,6 +166,14 @@ impl DockerManager {
                     memory_used_mb,
                     memory_limit_mb,
                 });
+        }
+
+        if let Ok(mut cache) = CPU_CACHE.write() {
+            let now_usec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_micros() as u64)
+                .unwrap_or(0);
+            prune_cpu_cache(&mut cache, now_usec);
         }
 
         // Final sanity check: cap each pod's CPU to system max
@@ -283,6 +288,7 @@ fn read_cgroup_v2_stats(
     let memory_used_mb = fs::read_to_string(cgroup_path.join("memory.current"))
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|usage| working_set_bytes(usage, cgroup_path, "inactive_file"))
         .map(|b| b as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0);
 
@@ -350,8 +356,11 @@ fn read_cgroup_v1_stats(
 
     let memory_used_mb = memory_path
         .as_ref()
-        .and_then(|p| fs::read_to_string(p.join("memory.usage_in_bytes")).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|p| {
+            let usage = fs::read_to_string(p.join("memory.usage_in_bytes")).ok()?;
+            let usage = usage.trim().parse::<u64>().ok()?;
+            Some(working_set_bytes(usage, p, "total_inactive_file"))
+        })
         .map(|b| b as f64 / (1024.0 * 1024.0))
         .unwrap_or(0.0);
 
@@ -378,6 +387,24 @@ fn read_cgroup_v1_stats(
     )
 }
 
+/// Memory usage minus the inactive page cache: the working set that
+/// `kubectl top`, `docker stats` and kubelet eviction go by. Raw usage also
+/// counts file cache the kernel can drop at any time, so a pod that only
+/// reads or writes files would look close to its limit.
+/// `inactive_key` is `inactive_file` on cgroup v2, `total_inactive_file` on v1.
+fn working_set_bytes(usage: u64, memory_cgroup: &std::path::Path, inactive_key: &str) -> u64 {
+    let inactive_file = std::fs::read_to_string(memory_cgroup.join("memory.stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(key, _)| *key == inactive_key)
+                .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    usage.saturating_sub(inactive_file)
+}
+
 /// Derive the memory cgroup path from a cpu cgroup path for cgroup v1
 /// e.g., /sys/fs/cgroup/cpu,cpuacct/kubepods/.../container_id
 ///     → /sys/fs/cgroup/memory/kubepods/.../container_id
@@ -400,52 +427,49 @@ fn derive_v1_memory_path(cpu_path: &std::path::Path) -> Option<std::path::PathBu
     }
 }
 
-/// Calculate CPU percentage using global cached delta (shared between v1 and v2)
+/// CPU percentage (100 = one core) since the container's previous sample,
+/// from the cumulative usage counter. Shared by the cgroup and agent paths.
+///
+/// The counter is exact, so any jump between samples is real load and is
+/// reported as is; only the host CPU count caps it.
 fn calculate_cpu_percent(container_id: &str, usage_usec: u64, now_usec: u64, num_cpus: f64) -> f64 {
-    let prev = CPU_CACHE
-        .read()
-        .ok()
-        .and_then(|cache| cache.get(container_id).cloned());
-
-    let (percent, prev_percent) = if let Some(prev) = prev {
-        let usage_delta = usage_usec.saturating_sub(prev.usage_usec) as f64;
-        let time_delta = now_usec.saturating_sub(prev.timestamp_usec) as f64;
-
-        let raw_percent = if time_delta >= MIN_CPU_SAMPLE_DELTA_USEC {
-            let calc = (usage_delta / time_delta) * 100.0;
-            calc.min(MAX_CPU_PERCENT)
-        } else {
-            prev.prev_cpu_percent
-        };
-
-        // Spike detection: reject suspiciously large jumps
-        let final_percent = if prev.prev_cpu_percent > 0.0
-            && raw_percent > prev.prev_cpu_percent + CPU_SPIKE_THRESHOLD_PERCENT
-            && raw_percent > CPU_SPIKE_MIN_VALUE_PERCENT
-        {
-            prev.prev_cpu_percent
-        } else {
-            raw_percent
-        };
-
-        (final_percent, prev.prev_cpu_percent)
-    } else {
-        (0.0, 0.0)
+    let Ok(mut cache) = CPU_CACHE.write() else {
+        return 0.0;
     };
 
-    // Update global cache
-    if let Ok(mut cache) = CPU_CACHE.write() {
-        cache.insert(
-            container_id.to_string(),
-            CachedCpuStats {
-                usage_usec,
-                timestamp_usec: now_usec,
-                prev_cpu_percent: if percent > 0.0 { percent } else { prev_percent },
-            },
-        );
-    }
+    let percent = match cache.get(container_id) {
+        Some(prev) => {
+            let time_delta = now_usec.saturating_sub(prev.timestamp_usec) as f64;
+            if time_delta < MIN_CPU_SAMPLE_DELTA_USEC {
+                // Too short a window to measure. Keep the older baseline so
+                // the next sample measures over a full window.
+                return prev.prev_cpu_percent;
+            }
+            let usage_delta = usage_usec.saturating_sub(prev.usage_usec) as f64;
+            ((usage_delta / time_delta) * 100.0).min(100.0 * num_cpus)
+        }
+        // First sample: no baseline yet
+        None => 0.0,
+    };
 
-    percent.min(100.0 * num_cpus)
+    cache.insert(
+        container_id.to_string(),
+        CachedCpuStats {
+            usage_usec,
+            timestamp_usec: now_usec,
+            prev_cpu_percent: percent,
+        },
+    );
+
+    percent
+}
+
+/// Drop baselines of containers that have not been sampled within the TTL,
+/// so the cache does not grow with every container a session has seen.
+/// Age-based rather than "not in this sample" so that clusters polled from
+/// the same process keep each other's baselines.
+fn prune_cpu_cache(cache: &mut HashMap<String, CachedCpuStats>, now_usec: u64) {
+    cache.retain(|_, entry| now_usec.saturating_sub(entry.timestamp_usec) < CPU_CACHE_TTL_USEC);
 }
 
 /// Find cgroup path for a container ID
@@ -659,7 +683,8 @@ fn search_cgroup_dir(dir: &std::path::Path, container_id: &str) -> Option<std::p
 }
 
 // === Agent-based stats collection ===
-// Runs k3dev-agent inside the k3s container via exec.
+// Runs k3dev-agent inside the k3s container via exec, once per sample or as
+// one long-running stream.
 // One exec call replaces N Docker API calls + N cgroup reads.
 
 /// Raw container stats from the agent JSON output
@@ -676,6 +701,10 @@ struct AgentContainer {
     cpu_period: u64,
     #[serde(rename = "mem")]
     mem_current: u64,
+    /// Inactive page cache. Absent from agents older than protocol 3, which
+    /// leaves the working set equal to the raw usage.
+    #[serde(rename = "mif", default)]
+    mem_inactive_file: u64,
     #[serde(rename = "ml")]
     mem_max: i64,
 }
@@ -702,117 +731,190 @@ impl DockerManager {
             .await?;
 
         let agent = parse_agent_output(&json)?;
-        let num_cpus = num_cpus::get() as f64;
+        Ok(pod_stats_from_agent(&agent, self.daemon_cpus().await))
+    }
 
-        let mut pod_stats: HashMap<String, ContainerStats> = HashMap::new();
+    /// Per-pod stats every `period` from one agent left running (`--watch`):
+    /// an exec per sample costs the Docker daemon and containerd far more
+    /// than the sample itself. Sends each sample to `tx` until `cancel` fires,
+    /// `tx` closes or the agent stops. Fails before the first sample when the
+    /// container's agent isn't this build's (installed by an older k3dev);
+    /// `get_pod_stats_via_agent` still works with it.
+    ///
+    /// Only the desktop app streams: the binary's own build of this module
+    /// sees no caller.
+    #[allow(dead_code)]
+    pub async fn watch_pod_stats_via_agent(
+        &self,
+        k3s_container: &str,
+        cgroup_root: &str,
+        period: std::time::Duration,
+        tx: tokio::sync::mpsc::Sender<Vec<ContainerStats>>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
+        use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
+        use futures_util::StreamExt;
 
-        for c in &agent.containers {
-            // Skip unknown containers (no Docker name mapping)
-            if c.pod == "_unknown" {
-                continue;
-            }
+        let expected = format!(
+            "k3dev-agent {}",
+            crate::cluster::k3s::K3sManager::AGENT_VERSION
+        );
+        let version = self
+            .exec_in_container(k3s_container, &["/usr/local/bin/k3dev-agent", "--version"])
+            .await?;
+        anyhow::ensure!(
+            version.trim() == expected,
+            "Agent can't stream samples: {}",
+            version.trim()
+        );
 
-            // CPU limit in millicores
-            let cpu_limit_millicores = if c.cpu_quota > 0 && c.cpu_period > 0 {
-                (c.cpu_quota as f64 / c.cpu_period as f64) * MILLICORES_PER_CORE
-            } else {
-                0.0
+        let secs = period.as_secs().max(1).to_string();
+        let root = cgroup_root.trim_start_matches('/');
+        let exec = self
+            .client
+            .create_exec(
+                k3s_container,
+                CreateExecOptions {
+                    cmd: Some(vec!["/usr/local/bin/k3dev-agent", "--watch", &secs, root]),
+                    attach_stdin: Some(true),
+                    attach_stdout: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .context("Failed to create exec")?;
+        let started = self
+            .client
+            .start_exec(&exec.id, Some(StartExecOptions::default()))
+            .await
+            .context("Failed to start exec")?;
+        let StartExecResults::Attached { mut output, input } = started else {
+            anyhow::bail!("Agent exec did not attach");
+        };
+        // Open for as long as this reads: the agent exits once its stdin closes
+        let _input = input;
+
+        let num_cpus = self.daemon_cpus().await;
+        // Silence well past the period means the agent is stuck
+        let stall = period * 3 + std::time::Duration::from_secs(5);
+        let mut buf = Vec::new();
+        loop {
+            let next = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                _ = tx.closed() => return Ok(()),
+                next = tokio::time::timeout(stall, output.next()) => next,
             };
-
-            // Memory
-            let memory_used_mb = c.mem_current as f64 / (1024.0 * 1024.0);
-            let memory_limit_mb = if c.mem_max > 0 {
-                c.mem_max as f64 / (1024.0 * 1024.0)
-            } else {
-                0.0
+            let chunk = match next {
+                Err(_) => anyhow::bail!("Agent stopped sending samples"),
+                Ok(None) => return Ok(()),
+                Ok(Some(chunk)) => chunk.context("Agent stream failed")?,
             };
-
-            // CPU delta using same global cache
-            let cpu_percent = {
-                let prev = CPU_CACHE
-                    .read()
-                    .ok()
-                    .and_then(|cache| cache.get(&c.id).cloned());
-
-                let (percent, prev_percent) = if let Some(prev) = prev {
-                    let usage_delta = c.cpu_usec.saturating_sub(prev.usage_usec) as f64;
-                    let time_delta = agent.ts.saturating_sub(prev.timestamp_usec) as f64;
-
-                    let raw_percent = if time_delta >= MIN_CPU_SAMPLE_DELTA_USEC {
-                        (usage_delta / time_delta) * 100.0
-                    } else {
-                        prev.prev_cpu_percent
-                    };
-
-                    // Spike detection
-                    let final_percent = if prev.prev_cpu_percent > 0.0
-                        && raw_percent > prev.prev_cpu_percent + CPU_SPIKE_THRESHOLD_PERCENT
-                        && raw_percent > CPU_SPIKE_MIN_VALUE_PERCENT
-                    {
-                        prev.prev_cpu_percent
-                    } else {
-                        raw_percent.min(MAX_CPU_PERCENT)
-                    };
-
-                    (final_percent, prev.prev_cpu_percent)
-                } else {
-                    (0.0, 0.0)
-                };
-
-                if let Ok(mut cache) = CPU_CACHE.write() {
-                    cache.insert(
-                        c.id.clone(),
-                        CachedCpuStats {
-                            usage_usec: c.cpu_usec,
-                            timestamp_usec: agent.ts,
-                            prev_cpu_percent: if percent > 0.0 { percent } else { prev_percent },
-                        },
-                    );
+            buf.extend_from_slice(&chunk.into_bytes());
+            while let Some(end) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=end).collect();
+                let agent = parse_agent_output(&String::from_utf8_lossy(&line))?;
+                if tx
+                    .send(pod_stats_from_agent(&agent, num_cpus))
+                    .await
+                    .is_err()
+                {
+                    return Ok(());
                 }
+            }
+        }
+    }
 
-                percent.min(100.0 * num_cpus)
-            };
+    /// CPUs of the machine the Docker daemon runs on, which is where the pods
+    /// run: not this machine with remote Docker or a Docker Desktop VM, and
+    /// more than this process sees when it is confined to fewer CPUs. Asked
+    /// once; the local count stands in until the daemon answers.
+    async fn daemon_cpus(&self) -> f64 {
+        self.daemon_cpus
+            .get_or_try_init(|| async {
+                let info = self.client.info().await?;
+                info.ncpu
+                    .filter(|&n| n > 0)
+                    .map(|n| n as f64)
+                    .ok_or_else(|| anyhow::anyhow!("Docker daemon reported no CPU count"))
+            })
+            .await
+            .copied()
+            .unwrap_or_else(|_| num_cpus::get() as f64)
+    }
+}
 
-            // Aggregate per pod (same logic as existing method)
-            let key = format!("{}/{}", c.ns, c.pod);
-            pod_stats
-                .entry(key)
-                .and_modify(|stats| {
-                    stats.cpu_percent += cpu_percent;
-                    if stats.cpu_limit_millicores > 0.0 && cpu_limit_millicores > 0.0 {
-                        stats.cpu_limit_millicores += cpu_limit_millicores;
-                    } else {
-                        stats.cpu_limit_millicores = 0.0;
-                    }
-                    stats.memory_used_mb += memory_used_mb;
-                    if stats.memory_limit_mb > 0.0 && memory_limit_mb > 0.0 {
-                        stats.memory_limit_mb += memory_limit_mb;
-                    } else {
-                        stats.memory_limit_mb = 0.0;
-                    }
-                })
-                .or_insert(ContainerStats {
-                    name: c.pod.clone(),
-                    namespace: c.ns.clone(),
-                    cpu_percent,
-                    cpu_limit_millicores,
-                    memory_used_mb,
-                    memory_limit_mb,
-                });
+/// Turn one agent sample into per-pod stats.
+fn pod_stats_from_agent(agent: &AgentOutput, num_cpus: f64) -> Vec<ContainerStats> {
+    let mut pod_stats: HashMap<String, ContainerStats> = HashMap::new();
+
+    for c in &agent.containers {
+        // Skip unknown containers (no Docker name mapping)
+        if c.pod == "_unknown" {
+            continue;
         }
 
-        let max_cpu_percent = num_cpus * 100.0;
-        let mut stats_list: Vec<ContainerStats> = pod_stats
-            .into_values()
-            .map(|mut s| {
-                s.cpu_percent = s.cpu_percent.min(max_cpu_percent);
-                s
-            })
-            .collect();
-        stats_list.sort_by(|a, b| a.name.cmp(&b.name));
+        // CPU limit in millicores
+        let cpu_limit_millicores = if c.cpu_quota > 0 && c.cpu_period > 0 {
+            (c.cpu_quota as f64 / c.cpu_period as f64) * MILLICORES_PER_CORE
+        } else {
+            0.0
+        };
 
-        Ok(stats_list)
+        // Memory: working set, as in the cgroup path
+        let memory_used_mb =
+            c.mem_current.saturating_sub(c.mem_inactive_file) as f64 / (1024.0 * 1024.0);
+        let memory_limit_mb = if c.mem_max > 0 {
+            c.mem_max as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+
+        // CPU delta against the agent's own timestamp, through the shared cache
+        let cpu_percent = calculate_cpu_percent(&c.id, c.cpu_usec, agent.ts, num_cpus);
+
+        // Aggregate per pod (same logic as existing method)
+        let key = format!("{}/{}", c.ns, c.pod);
+        pod_stats
+            .entry(key)
+            .and_modify(|stats| {
+                stats.cpu_percent += cpu_percent;
+                if stats.cpu_limit_millicores > 0.0 && cpu_limit_millicores > 0.0 {
+                    stats.cpu_limit_millicores += cpu_limit_millicores;
+                } else {
+                    stats.cpu_limit_millicores = 0.0;
+                }
+                stats.memory_used_mb += memory_used_mb;
+                if stats.memory_limit_mb > 0.0 && memory_limit_mb > 0.0 {
+                    stats.memory_limit_mb += memory_limit_mb;
+                } else {
+                    stats.memory_limit_mb = 0.0;
+                }
+            })
+            .or_insert(ContainerStats {
+                name: c.pod.clone(),
+                namespace: c.ns.clone(),
+                cpu_percent,
+                cpu_limit_millicores,
+                memory_used_mb,
+                memory_limit_mb,
+            });
     }
+
+    if let Ok(mut cache) = CPU_CACHE.write() {
+        prune_cpu_cache(&mut cache, agent.ts);
+    }
+
+    let max_cpu_percent = num_cpus * 100.0;
+    let mut stats_list: Vec<ContainerStats> = pod_stats
+        .into_values()
+        .map(|mut s| {
+            s.cpu_percent = s.cpu_percent.min(max_cpu_percent);
+            s
+        })
+        .collect();
+    stats_list.sort_by(|a, b| a.name.cmp(&b.name));
+
+    stats_list
 }
 
 /// Parse the JSON output from k3dev-agent.
@@ -825,4 +927,229 @@ fn parse_agent_output(json: &str) -> Result<AgentOutput> {
         ));
     }
     serde_json::from_str(json).context("Failed to parse agent JSON output")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    const SEC: u64 = 1_000_000;
+    const MIB: u64 = 1024 * 1024;
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    fn fake_cgroup(name: &str, files: &[(&str, String)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("k3dev-stats-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, content) in files {
+            let path = dir.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        dir
+    }
+
+    fn cleanup(dir: &Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cpu_percent_first_sample_has_no_baseline() {
+        assert_close(
+            calculate_cpu_percent("cpu-first", 5 * SEC, 10 * SEC, 8.0),
+            0.0,
+        );
+    }
+
+    #[test]
+    fn cpu_percent_is_usage_over_wall_time() {
+        let id = "cpu-steady";
+        calculate_cpu_percent(id, 0, 10 * SEC, 8.0);
+        // 3 s of CPU in 2 s of wall time = 1.5 cores
+        assert_close(calculate_cpu_percent(id, 3 * SEC, 12 * SEC, 8.0), 150.0);
+    }
+
+    #[test]
+    fn cpu_percent_follows_a_sustained_jump_in_load() {
+        let id = "cpu-step";
+        calculate_cpu_percent(id, 0, 10 * SEC, 8.0);
+        // One core busy...
+        assert_close(calculate_cpu_percent(id, 2 * SEC, 12 * SEC, 8.0), 100.0);
+        // ...then six. The counter is exact, so the jump is real and must show.
+        assert_close(calculate_cpu_percent(id, 14 * SEC, 14 * SEC, 8.0), 600.0);
+        assert_close(calculate_cpu_percent(id, 26 * SEC, 16 * SEC, 8.0), 600.0);
+    }
+
+    #[test]
+    fn cpu_percent_reports_last_value_for_samples_too_close_together() {
+        let id = "cpu-close";
+        calculate_cpu_percent(id, 0, 10 * SEC, 8.0);
+        assert_close(calculate_cpu_percent(id, SEC, 12 * SEC, 8.0), 50.0);
+        assert_close(
+            calculate_cpu_percent(id, SEC + 10_000, 12 * SEC + 10_000, 8.0),
+            50.0,
+        );
+    }
+
+    #[test]
+    fn cpu_percent_is_capped_at_host_cpus() {
+        let id = "cpu-cap";
+        calculate_cpu_percent(id, 0, 10 * SEC, 4.0);
+        assert_close(calculate_cpu_percent(id, 20 * SEC, 12 * SEC, 4.0), 400.0);
+    }
+
+    #[test]
+    fn cpu_cache_prune_drops_containers_not_sampled_recently() {
+        let entry = |timestamp_usec| CachedCpuStats {
+            usage_usec: 0,
+            timestamp_usec,
+            prev_cpu_percent: 0.0,
+        };
+        let mut cache = HashMap::new();
+        cache.insert("gone".to_string(), entry(0));
+        cache.insert("live".to_string(), entry(600 * SEC));
+        prune_cpu_cache(&mut cache, 601 * SEC);
+        assert!(cache.contains_key("live"));
+        assert!(!cache.contains_key("gone"));
+    }
+
+    #[test]
+    fn cgroup_v2_memory_is_working_set() {
+        let dir = fake_cgroup(
+            "v2",
+            &[
+                ("cpu.stat", "usage_usec 0\nuser_usec 0\nsystem_usec 0\n".into()),
+                ("cpu.max", "50000 100000\n".into()),
+                ("memory.current", format!("{}\n", 700 * MIB)),
+                ("memory.max", format!("{}\n", 1024 * MIB)),
+                (
+                    "memory.stat",
+                    format!(
+                        "anon {}\nfile {}\ninactive_anon 0\nactive_anon {}\ninactive_file {}\nactive_file {}\n",
+                        100 * MIB,
+                        600 * MIB,
+                        100 * MIB,
+                        500 * MIB,
+                        100 * MIB
+                    ),
+                ),
+            ],
+        );
+        let (_, cpu_limit, mem_used, mem_limit) =
+            read_cgroup_v2_stats(&dir, "v2-mem", 10 * SEC, 8.0);
+        cleanup(&dir);
+        assert_close(cpu_limit, 500.0);
+        assert_close(mem_used, 200.0);
+        assert_close(mem_limit, 1024.0);
+    }
+
+    #[test]
+    fn cgroup_v1_memory_is_working_set() {
+        let base = fake_cgroup(
+            "v1",
+            &[
+                ("cpu,cpuacct/kubepods/c1/cpuacct.usage", "0\n".into()),
+                ("cpu,cpuacct/kubepods/c1/cpu.cfs_quota_us", "-1\n".into()),
+                (
+                    "cpu,cpuacct/kubepods/c1/cpu.cfs_period_us",
+                    "100000\n".into(),
+                ),
+                (
+                    "memory/kubepods/c1/memory.usage_in_bytes",
+                    format!("{}\n", 300 * MIB),
+                ),
+                (
+                    "memory/kubepods/c1/memory.limit_in_bytes",
+                    "9223372036854771712\n".into(),
+                ),
+                (
+                    "memory/kubepods/c1/memory.stat",
+                    format!(
+                        "cache {}\ninactive_file {}\ntotal_cache {}\ntotal_inactive_file {}\n",
+                        200 * MIB,
+                        150 * MIB,
+                        200 * MIB,
+                        150 * MIB
+                    ),
+                ),
+            ],
+        );
+        let (_, cpu_limit, mem_used, mem_limit) = read_cgroup_v1_stats(
+            &base.join("cpu,cpuacct/kubepods/c1"),
+            "v1-mem",
+            10 * SEC,
+            8.0,
+        );
+        cleanup(&base);
+        assert_close(cpu_limit, 0.0);
+        assert_close(mem_used, 150.0);
+        assert_close(mem_limit, 0.0);
+    }
+
+    #[test]
+    fn agent_stats_aggregate_per_pod_with_working_set() {
+        let json = format!(
+            r#"{{"ts":10000000,"containers":[
+                {{"id":"a1","pod":"web","ns":"default","cpu":0,"cq":50000,"cp":100000,"mem":{},"mif":{},"ml":{}}},
+                {{"id":"a2","pod":"web","ns":"default","cpu":0,"cq":25000,"cp":100000,"mem":{},"mif":0,"ml":{}}},
+                {{"id":"a3","pod":"_unknown","ns":"_unknown","cpu":0,"cq":-1,"cp":100000,"mem":1,"mif":0,"ml":-1}}
+            ]}}"#,
+            400 * MIB,
+            300 * MIB,
+            512 * MIB,
+            50 * MIB,
+            256 * MIB
+        );
+        let stats = pod_stats_from_agent(&parse_agent_output(&json).unwrap(), 8.0);
+        assert_eq!(stats.len(), 1);
+        let web = &stats[0];
+        assert_eq!(
+            (web.namespace.as_str(), web.name.as_str()),
+            ("default", "web")
+        );
+        assert_close(web.cpu_limit_millicores, 750.0);
+        assert_close(web.memory_used_mb, 150.0);
+        assert_close(web.memory_limit_mb, 768.0);
+    }
+
+    #[test]
+    fn agent_stats_one_unlimited_container_makes_pod_unlimited() {
+        let json = r#"{"ts":10000000,"containers":[
+            {"id":"b1","pod":"p","ns":"n","cpu":0,"cq":50000,"cp":100000,"mem":0,"mif":0,"ml":1048576},
+            {"id":"b2","pod":"p","ns":"n","cpu":0,"cq":-1,"cp":100000,"mem":0,"mif":0,"ml":-1}
+        ]}"#;
+        let stats = pod_stats_from_agent(&parse_agent_output(json).unwrap(), 8.0);
+        assert_close(stats[0].cpu_limit_millicores, 0.0);
+        assert_close(stats[0].memory_limit_mb, 0.0);
+    }
+
+    #[test]
+    fn agent_stats_cpu_uses_agent_timestamps() {
+        let sample = |ts: u64, cpu: u64| {
+            format!(
+                r#"{{"ts":{ts},"containers":[{{"id":"c-ts","pod":"p","ns":"n","cpu":{cpu},"cq":-1,"cp":100000,"mem":0,"mif":0,"ml":-1}}]}}"#
+            )
+        };
+        pod_stats_from_agent(&parse_agent_output(&sample(10 * SEC, 0)).unwrap(), 8.0);
+        let stats = pod_stats_from_agent(&parse_agent_output(&sample(12 * SEC, SEC)).unwrap(), 8.0);
+        assert_close(stats[0].cpu_percent, 50.0);
+    }
+
+    #[test]
+    fn agent_output_without_inactive_file_falls_back_to_usage() {
+        // An agent from an older prebuilt image does not report `mif`.
+        let json = format!(
+            r#"{{"ts":1,"containers":[{{"id":"d1","pod":"p","ns":"n","cpu":0,"cq":-1,"cp":100000,"mem":{},"ml":-1}}]}}"#,
+            64 * MIB
+        );
+        let stats = pod_stats_from_agent(&parse_agent_output(&json).unwrap(), 8.0);
+        assert_close(stats[0].memory_used_mb, 64.0);
+    }
 }

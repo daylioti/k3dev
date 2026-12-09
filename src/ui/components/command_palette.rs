@@ -156,6 +156,16 @@ impl CommandPalette {
                 description: Some("Reopen the TUI against another cluster's config".to_string()),
             },
             PaletteCommand {
+                id: PaletteCommandId::AppServiceMap,
+                name: "Service Map".to_string(),
+                shortcut: Some("g".to_string()),
+                category: CommandCategory::Application,
+                description: Some(
+                    "Live traffic between workloads: rates, throughput, latency, errors"
+                        .to_string(),
+                ),
+            },
+            PaletteCommand {
                 id: PaletteCommandId::AppHelp,
                 name: "Show Help".to_string(),
                 shortcut: Some("?".to_string()),

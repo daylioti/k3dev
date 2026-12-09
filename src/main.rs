@@ -21,6 +21,7 @@ mod hooks;
 mod k8s;
 mod keybindings;
 mod logging;
+mod traffic;
 mod tty;
 mod ui;
 
@@ -30,7 +31,7 @@ use ui::components::ClusterAction;
 #[derive(Parser)]
 #[command(name = "k3dev")]
 #[command(version = env!("K3DEV_VERSION"))]
-#[command(about = "TUI for local k3s cluster development")]
+#[command(about = "TUI and desktop app for local k3s cluster development")]
 struct Cli {
     /// Path to configuration file
     #[arg(short, long, global = true)]
@@ -42,6 +43,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum CliCommand {
+    /// Open the desktop app (also opens when k3dev starts without a terminal)
+    #[cfg(feature = "desktop")]
+    #[command(alias = "gui")]
+    Desktop {
+        /// Add k3dev to the application launcher, pointing at this binary
+        /// (and at --config, if given), then exit
+        #[arg(long, conflicts_with = "uninstall")]
+        install: bool,
+        /// Remove the launcher entries added by --install, then exit
+        #[arg(long)]
+        uninstall: bool,
+    },
     /// Start the cluster
     Start,
     /// Stop the cluster
@@ -212,8 +225,7 @@ fn restore_terminal() {
     let _ = stdout.flush();
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     // On macOS, ensure Homebrew binary paths are in PATH.
     // ARM64 macOS installs Homebrew to /opt/homebrew/bin, which may not be
     // in PATH for non-interactive shells (e.g., launched from GUI apps).
@@ -236,6 +248,44 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
 
+    // The desktop app needs the main thread for its own event loop, so it
+    // runs outside `block_on`, with the runtime serving its background work.
+    #[cfg(feature = "desktop")]
+    {
+        let open_window = match &cli.command {
+            Some(CliCommand::Desktop { install: true, .. }) => {
+                return k3dev::desktop::install_launcher(cli.config.as_deref());
+            }
+            Some(CliCommand::Desktop {
+                uninstall: true, ..
+            }) => return k3dev::desktop::uninstall_launcher(),
+            Some(CliCommand::Desktop { .. }) => true,
+            Some(_) => false,
+            None => k3dev::desktop::started_outside_terminal(),
+        };
+        if open_window {
+            // A few requests and streams at a time, all async: two workers
+            // serve them, where the default is a thread per CPU
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            let config = cli.config.as_deref().map(std::path::Path::new);
+            let result = k3dev::desktop::run(runtime.handle().clone(), config);
+            // Let in-flight Docker/K8s calls finish their current step, bounded
+            runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+            return result;
+        }
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run(cli))
+}
+
+/// Run a headless subcommand, or the TUI when none was given.
+async fn run(cli: Cli) -> Result<()> {
     // If a subcommand was given, run headlessly (no TUI)
     if let Some(cmd) = &cli.command {
         let config_path = cli.config.as_deref();

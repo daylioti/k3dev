@@ -1,6 +1,6 @@
 # k3dev
 
-A TUI for managing local K3s clusters in Docker.
+A TUI and desktop app for managing local K3s clusters in Docker — one binary.
 
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
@@ -9,13 +9,14 @@ A TUI for managing local K3s clusters in Docker.
 
 - **Cluster Lifecycle** - Start, stop, restart, and delete K3s clusters
 - **Fast Startup via Snapshots** - First start creates a snapshot image; subsequent starts take seconds
+- **Desktop App** - The same cluster, pods, logs, ingress, custom commands and diagnostics in a native window (`k3dev desktop`)
 - **Headless CLI Mode** - Run cluster actions, diagnostics, and pod operations without the TUI
 - **Diagnostics & Preflight Checks** - Verify the cluster is healthy or ready to start
 - **Image Pull Progress** - Byte-level progress bars for Docker image pulls
 - **Pod Operations** - Execute commands inside pods with an interactive terminal
 - **Multiple Clusters** - Run several clusters at once on the shared host Docker daemon, each on clean URLs
 - **Ingress Management** - View endpoints with health checks and `/etc/hosts` integration
-- **Custom Commands** - Hierarchical command menus with placeholders and keybind shortcuts
+- **Custom Commands** - Hierarchical command menus with placeholders and keybind shortcuts, from the config file and from labelled ConfigMaps in the cluster (watched live)
 - **Resource Monitoring** - CPU and memory stats for containers and pods
 - **Hooks** - Run shell commands on `on_cluster_available` / `on_services_deployed` / `on_snapshot_created`
 - **Docker Passthrough** - `k3dev docker ...` targets the cluster's Docker daemon
@@ -60,6 +61,7 @@ curl -fsSL https://raw.githubusercontent.com/daylioti/k3dev/main/install.sh | ba
 ```
 
 This automatically detects your architecture and installs to `~/.local/bin`.
+In a graphical session it also adds k3dev to the application launcher.
 
 ### cargo binstall
 
@@ -78,14 +80,31 @@ chmod +x k3dev-linux-x86_64
 sudo mv k3dev-linux-x86_64 /usr/local/bin/k3dev
 ```
 
+The `-musl` builds are static and include the terminal UI and CLI only; the
+others also contain the desktop app (see [Desktop app](docs/DESKTOP.md#which-binaries-include-it)).
+
 ### From Source
 
 ```bash
 git clone https://github.com/daylioti/k3dev.git
 cd k3dev
-cargo build --release
+cargo build --release                          # TUI + desktop app
+cargo build --release --no-default-features    # TUI and CLI only
 # Binary: target/release/k3dev
 ```
+
+The desktop app needs a few system development packages on Linux — see
+[docs/DESKTOP.md](docs/DESKTOP.md#building-from-source).
+
+## Usage
+
+```bash
+k3dev                     # terminal UI
+k3dev desktop             # desktop app
+k3dev desktop --install   # add the desktop app (and the TUI) to the app launcher
+```
+
+See [docs/DESKTOP.md](docs/DESKTOP.md) for what the desktop app covers.
 
 ## Configuration
 
@@ -198,6 +217,7 @@ See [docs/CLI.md](docs/CLI.md) for the full reference.
 | `Tab` | Switch panel |
 | `H` | Update /etc/hosts |
 | `c` | Switch cluster |
+| `g` | Service map |
 
 Vim-style number prefixes supported (e.g., `3j`).
 

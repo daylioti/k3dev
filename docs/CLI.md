@@ -1,6 +1,6 @@
 # CLI Reference
 
-Running `k3dev` with no arguments launches the interactive TUI. Passing any subcommand runs the action headlessly, prints colored output to stdout, and exits with a conventional status code (`0` on success, `1` on failure).
+Running `k3dev` with no arguments launches the interactive TUI (or, when started without a terminal, the desktop app). Passing any subcommand runs the action headlessly, prints colored output to stdout, and exits with a conventional status code (`0` on success, `1` on failure).
 
 ## Global Flags
 
@@ -11,6 +11,16 @@ Running `k3dev` with no arguments launches the interactive TUI. Passing any subc
 | `-V, --version` | Print version |
 
 Config resolution (when `--config` is not provided) follows the same order as the TUI: `./k3dev.yml` → `~/.config/k3dev/config.yml` → `/etc/k3dev/config.yml`.
+
+## Desktop App
+
+| Command | Description |
+|---------|-------------|
+| `k3dev desktop` | Open the desktop app (alias `k3dev gui`). Not in the `-musl` builds. |
+| `k3dev desktop --install` | Add launcher entries for the desktop app and the TUI, pointing at this binary (and at `--config`, if given). |
+| `k3dev desktop --uninstall` | Remove those launcher entries. |
+
+See [DESKTOP.md](DESKTOP.md).
 
 ## Cluster Lifecycle
 

@@ -409,6 +409,39 @@ impl PlatformInfo {
             .ok()
     }
 
+    /// Warning when the host's per-user inotify instance limit has no room for
+    /// `clusters` running clusters, with the command that raises it.
+    ///
+    /// Every pod container's shim, each kubelet and k3s itself, and each
+    /// Cilium agent hold inotify instances, all as root on the Docker host.
+    /// When they run out kubelet fails to start ("too many open files") and
+    /// the cluster never answers. Many distributions default to 128, which
+    /// is about three clusters. `None` when it fits, or when the limit that
+    /// applies is not this machine's (Docker in a VM or on another host).
+    pub fn inotify_shortfall(clusters: usize) -> Option<String> {
+        // Measured on an idle single-node cluster: ~20 for k3s, the rest one
+        // per pod container shim, plus what the host itself holds.
+        const PER_CLUSTER: u64 = 35;
+        const BASELINE: u64 = 20;
+
+        if cfg!(not(target_os = "linux")) || Self::is_docker_remote() {
+            return None;
+        }
+        let limit: u64 = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let need = BASELINE + PER_CLUSTER * clusters as u64;
+        (limit < need).then(|| {
+            format!(
+                "fs.inotify.max_user_instances is {limit}, but {clusters} running cluster(s) need about {need}; \
+                 kubelet fails with \"too many open files\" when it runs out. Raise it with \
+                 `sudo sysctl fs.inotify.max_user_instances=512` (persist it in /etc/sysctl.d/)"
+            )
+        })
+    }
+
     /// Detect the host's iptables backend mode ("nft" or "legacy").
     /// K3s should use the same mode to avoid invisible rules.
     /// For remote Docker, returns "legacy" (safe default — local iptables is irrelevant).

@@ -25,7 +25,9 @@ jobs:
           targets: x86_64-unknown-linux-musl
 
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools pkg-config libfreetype-dev libxkbcommon-x11-dev
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -45,6 +47,10 @@ jobs:
 
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+
+      # The musl release builds turn the desktop app off
+      - name: Clippy (without the desktop app)
+        run: cargo clippy --all-targets --no-default-features -- -D warnings
 
       - name: Build
         run: cargo build --release

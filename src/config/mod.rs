@@ -1,13 +1,18 @@
 mod loader;
+mod merge;
 mod timeouts;
 mod types;
 mod validator;
 
-pub use loader::{expand_home, get_exec_placeholders, ConfigLoader};
+pub use loader::{
+    expand_home, get_exec_placeholders, parse_commands_document, substitute_exec_inputs,
+    ConfigLoader,
+};
+pub use merge::{command_name_path, merge_command_groups};
 pub use timeouts::{RefreshConfig, RefreshScheduler, RefreshTask};
 pub use types::{
-    CommandEntry, CommandGroup, Config, ExecConfig, ExecutionTarget, HookCommand, HookEvent,
-    HooksConfig, InfoBlock, InfrastructureConfig, InputDefinition, InputSpec, KeybindingsConfig,
-    LoggingConfig, SpeedupConfig, UiConfig, VisibleCheck,
+    ClusterCommandsConfig, CommandEntry, CommandGroup, Config, ExecConfig, ExecutionTarget,
+    HookCommand, HookEvent, HooksConfig, InfoBlock, InfrastructureConfig, InputDefinition,
+    InputSpec, KeybindingsConfig, LoggingConfig, SpeedupConfig, UiConfig, VisibleCheck,
 };
 pub use validator::ConfigValidator;

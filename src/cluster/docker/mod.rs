@@ -39,6 +39,8 @@ use std::time::Duration;
 pub struct DockerManager {
     socket_path: PathBuf,
     pub(crate) client: Docker,
+    /// CPU count of the daemon's machine, looked up on first use
+    daemon_cpus: tokio::sync::OnceCell<f64>,
 }
 
 impl DockerManager {
@@ -48,6 +50,7 @@ impl DockerManager {
         Ok(Self {
             socket_path,
             client,
+            daemon_cpus: tokio::sync::OnceCell::new(),
         })
     }
 

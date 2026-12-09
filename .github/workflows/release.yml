@@ -19,14 +19,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The desktop app links system libraries a static binary cannot
+          # carry, so the musl builds leave it out (TUI and CLI only).
           - target: x86_64-unknown-linux-gnu
             artifact: k3dev-linux-x86_64
           - target: x86_64-unknown-linux-musl
             artifact: k3dev-linux-x86_64-musl
+            cargo_flags: --no-default-features
           - target: aarch64-unknown-linux-gnu
             artifact: k3dev-linux-aarch64
           - target: aarch64-unknown-linux-musl
             artifact: k3dev-linux-aarch64-musl
+            cargo_flags: --no-default-features
 
     steps:
       - name: Checkout
@@ -157,6 +161,12 @@ jobs:
             echo "OK: $(file "$asset")"
           done
 
+      - name: Install desktop app build dependencies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfreetype-dev libxkbcommon-x11-dev
+
       - name: Build (native)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
@@ -167,7 +177,7 @@ jobs:
       - name: Build (cross)
         if: matrix.target != 'x86_64-unknown-linux-gnu'
         run: |
-          cross build --release --target ${{ matrix.target }}
+          cross build --release --target ${{ matrix.target }} ${{ matrix.cargo_flags }}
 
       - name: Install UPX
         run: |

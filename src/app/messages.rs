@@ -101,6 +101,9 @@ pub enum AppMessage {
     /// K8s client initialized (lazy, triggered when cluster becomes running)
     K8sClientReady(Option<crate::k8s::K8sClient>),
 
+    /// Service map stream update, tagged with the stream's generation
+    ServiceMapUpdate(u64, crate::traffic::Update),
+
     /// Image architecture data for pods (pod_key → architecture string)
     ImageArchUpdated(HashMap<String, String>),
 
@@ -141,9 +144,17 @@ pub enum AppMessage {
 
     /// A visibility probe finished — the target entry's shown-state may have flipped.
     VisibilityUpdated {
+        /// `visibility_generation` when the probe started
+        generation: u64,
         id: usize,
         visible: bool,
         error: Option<String>,
+    },
+
+    /// Commands from the cluster's ConfigMaps, tagged with the watch's session
+    ClusterCommandsLoaded {
+        session: u64,
+        commands: crate::commands::ClusterCommands,
     },
 }
 
@@ -256,6 +267,7 @@ impl App {
                     // StatsRefresh tick (~2s of dead time on startup).
                     self.spawn_pod_stats_check();
                     self.spawn_pending_pods_check();
+                    self.ensure_cluster_commands_watch();
                     // Lazily init K8s client now that cluster is running
                     if self.k8s_client.is_none() {
                         let tx = self.message_tx.clone();
@@ -290,6 +302,8 @@ impl App {
                     // Hide `type: pod` gated entries now that no pods exist.
                     self.recompute_pod_visibility();
                     self.volume_entries_cache.clear();
+                    self.close_service_map();
+                    self.stop_cluster_commands_watch();
                 }
             }
             AppMessage::IngressEntriesLoaded(entries) => {
@@ -532,6 +546,11 @@ impl App {
             AppMessage::K8sClientReady(client) => {
                 self.k8s_client = client;
             }
+            AppMessage::ServiceMapUpdate(generation, update) => {
+                if generation == self.service_map_generation && self.service_map_cancel.is_some() {
+                    self.service_map.apply(update);
+                }
+            }
             AppMessage::RunningClustersLoaded(running) => {
                 self.cluster_switcher.apply_running(&running);
             }
@@ -550,11 +569,23 @@ impl App {
                 }
                 self.menu.update_info_block(index, result);
             }
-            AppMessage::VisibilityUpdated { id, visible, error } => {
+            AppMessage::VisibilityUpdated {
+                generation,
+                id,
+                visible,
+                error,
+            } => {
                 if let Some(err) = error {
                     tracing::debug!(id = id, "visibility probe error: {}", err);
                 }
-                self.apply_visibility_update(id, visible);
+                if generation == self.visibility_generation {
+                    self.apply_visibility_update(id, visible);
+                }
+            }
+            AppMessage::ClusterCommandsLoaded { session, commands } => {
+                if session == self.cluster_commands_session {
+                    self.apply_cluster_commands(commands);
+                }
             }
             AppMessage::CaptureStatus(line) => {
                 tracing::info!(target: "capture", "{}", line);
@@ -610,11 +641,12 @@ impl App {
     fn merge_and_update_pod_stats(&mut self) {
         let mut pod_stats: Vec<PodStat> = Vec::new();
 
-        // Build a set of running pod names for quick lookup
-        let running_pod_names: HashSet<String> = self
+        // Running pods by (namespace, name): pod names are only unique
+        // within a namespace
+        let running_pods: HashSet<(&str, &str)> = self
             .running_pods_cache
             .iter()
-            .map(|s| s.name.clone())
+            .map(|s| (s.namespace.as_str(), s.name.as_str()))
             .collect();
 
         // Add running pods with Running state
@@ -634,7 +666,7 @@ impl App {
         // Add pending pods (only if not already in running list)
         for pending in &self.pending_pods_cache {
             // Skip if this pod is already running (cgroups data is more accurate)
-            if running_pod_names.contains(&pending.name) {
+            if running_pods.contains(&(pending.namespace.as_str(), pending.name.as_str())) {
                 continue;
             }
 
@@ -752,5 +784,55 @@ impl App {
             self.pod_detail_panel
                 .set_volume_entries(self.volume_entries_cache.clone());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pending(namespace: &str, name: &str) -> PendingPodInfo {
+        PendingPodInfo {
+            name: name.into(),
+            namespace: namespace.into(),
+            containers: Vec::new(),
+            started_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_pod_is_kept_when_a_running_pod_in_another_namespace_shares_its_name() {
+        let config =
+            std::env::temp_dir().join(format!("k3dev-merge-test-{}.yml", std::process::id()));
+        std::fs::write(&config, "infrastructure:\n  cluster_name: merge-test\n").unwrap();
+        let mut app = App::new(config.to_str()).await.unwrap();
+        let _ = std::fs::remove_file(&config);
+        // Keep the merge from asking Docker for image architectures
+        app.image_arch_check_pending = true;
+
+        app.running_pods_cache = vec![ContainerStats {
+            name: "api".into(),
+            namespace: "staging".into(),
+            ..Default::default()
+        }];
+        app.pending_pods_cache = vec![pending("prod", "api"), pending("staging", "api")];
+        app.merge_and_update_pod_stats();
+
+        let shown: Vec<(&str, &str, bool)> = app
+            .pod_stats
+            .pods()
+            .iter()
+            .map(|p| {
+                (
+                    p.namespace.as_str(),
+                    p.name.as_str(),
+                    matches!(p.state, PodState::Running),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("prod", "api", false), ("staging", "api", true)]
+        );
     }
 }

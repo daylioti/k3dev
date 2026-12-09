@@ -2,7 +2,7 @@
 name = "k3dev"
 version = "0.2.3"
 edition = "2021"
-description = "TUI for local k3s cluster development"
+description = "TUI and desktop app for local k3s cluster development"
 authors = ["daylioti"]
 license = "MIT"
 repository = "https://github.com/daylioti/k3dev"
@@ -33,6 +33,12 @@ pkg-url = "{ repo }/releases/download/v{ version }/k3dev-macos-x86_64"
 
 [package.metadata.binstall.overrides.aarch64-apple-darwin]
 pkg-url = "{ repo }/releases/download/v{ version }/k3dev-macos-aarch64"
+
+[features]
+default = ["desktop"]
+# Desktop app (`k3dev desktop`). Off for the static musl builds: GPUI links
+# system libraries (xcb, xkbcommon) that a static binary cannot carry.
+desktop = ["dep:gpui"]
 
 [dependencies]
 # TUI
@@ -101,9 +107,28 @@ nix = { version = "0.29", features = ["fs", "process", "term", "user"] }
 # Cross-platform URL opening
 open = "5"
 
+# Desktop app. Shaders are compiled at runtime so macOS builds do not need
+# Xcode's separately installed Metal toolchain.
+gpui = { version = "0.2.2", optional = true, features = ["runtime_shaders"] }
+
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
 opt-level = 3
+
+# gpui 0.2.2 with two changes, both for Linux, and without the examples:
+# - Its Wayland client unwrapped the keyboard state when a compositor sent
+#   modifiers or keys before a usable keymap (wlroots does while its seat has
+#   no keyboard), aborting the app at startup. That input is now ignored until
+#   a keymap arrives (src/platform/linux/wayland/client.rs).
+# - Frames ran on every display refresh: a Wayland window woke itself and the
+#   compositor even when idle, and for a second after any input, pointer
+#   motion included, every window presented its unchanged scene again (a full
+#   redraw under software rendering). A Wayland window now asks for frames
+#   only while something changes, and Linux skips the re-presenting
+#   (src/window.rs, src/platform.rs, src/platform/linux/wayland/window.rs).
+# Drop the fork once a release on crates.io covers both.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }

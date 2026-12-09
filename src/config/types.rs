@@ -28,6 +28,10 @@ pub struct Config {
     #[serde(default)]
     pub commands: Vec<CommandGroup>,
 
+    /// Custom commands published by the cluster in ConfigMaps
+    #[serde(default)]
+    pub cluster_commands: ClusterCommandsConfig,
+
     #[serde(default)]
     pub info_blocks: Vec<InfoBlock>,
 
@@ -156,6 +160,8 @@ pub struct KeybindingsConfig {
     pub update_hosts: Option<String>,
     #[serde(default)]
     pub switch_cluster: Option<String>,
+    #[serde(default)]
+    pub service_map: Option<String>,
     #[serde(default)]
     pub cancel: Option<String>,
 
@@ -452,6 +458,47 @@ pub struct CommandGroup {
 
     #[serde(default)]
     pub commands: Vec<CommandEntry>,
+}
+
+/// Where the cluster publishes custom commands.
+///
+/// Every ConfigMap matching `selector` is read: each of its `*.yaml` / `*.yml`
+/// keys holds `commands:` (and optionally `placeholders:`) in the same form as
+/// the config file. The ConfigMaps are watched while the cluster runs, and
+/// their commands are merged into the config file's.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ClusterCommandsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// Label selector the ConfigMaps must match
+    #[serde(default = "default_cluster_commands_selector")]
+    pub selector: String,
+
+    /// Only look in this namespace; empty looks in every namespace
+    #[serde(default)]
+    pub namespace: String,
+
+    /// Accept `host` and `docker` targets from the ConfigMaps. Off by default:
+    /// they run on this machine, and a ConfigMap is far easier to get written
+    /// than this machine is to get into.
+    #[serde(default)]
+    pub allow_host: bool,
+}
+
+impl Default for ClusterCommandsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            selector: default_cluster_commands_selector(),
+            namespace: String::new(),
+            allow_host: false,
+        }
+    }
+}
+
+fn default_cluster_commands_selector() -> String {
+    "k3dev/commands=true".to_string()
 }
 
 /// A single executable command or submenu
