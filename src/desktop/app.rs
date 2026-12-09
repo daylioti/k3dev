@@ -545,7 +545,7 @@ impl Workspace {
         }
         self.run_bg(cx, async { config_registry::all() }, |this, all, cx| {
             let mut entries: Vec<_> = all.into_iter().collect();
-            entries.sort_by(|a, b| b.1.last_used.cmp(&a.1.last_used));
+            entries.sort_by_key(|a| std::cmp::Reverse(a.1.last_used));
             this.switcher = Some(entries);
             cx.notify();
         });

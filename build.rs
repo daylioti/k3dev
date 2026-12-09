@@ -14,7 +14,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SOCAT_VERSION: &str = "1.8.0.3";
+const SOCAT_VERSION: &str = "1.8.1.3";
 const GITHUB_REPO: &str = "daylioti/k3dev";
 
 fn main() {
@@ -142,10 +142,7 @@ fn needs_build(path: &Path) -> bool {
         return true;
     };
     // ELF magic: 0x7f ELF
-    if data.len() < 4 || &data[..4] != b"\x7fELF" {
-        return true;
-    }
-    false
+    data.len() < 4 || &data[..4] != b"\x7fELF"
 }
 
 // ---------------------------------------------------------------------------
@@ -249,7 +246,7 @@ fn try_docker_build_socat(assets_dir: &Path, arch: &str) -> bool {
             platform,
             "-v",
             &format!("{}:/out", assets_dir.display()),
-            "alpine:3.21",
+            "alpine:3.25",
             "sh",
             "-c",
             &format!(
@@ -413,7 +410,7 @@ fn try_docker_build_helper(src_dir: &Path, assets_dir: &Path, arch: &str, bin: &
             &format!("{}:/out", assets_dir.display()),
             "-w",
             "/work",
-            "rust:1.86-alpine",
+            "rust:1.100-alpine",
             "sh",
             "-c",
             &format!(

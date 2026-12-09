@@ -84,7 +84,7 @@ impl K3sManager {
         // A snapshot carries the Cilium manifest it was created with
         hasher.update(crate::cluster::cilium::helm_chart(config, docker_root).as_bytes());
         let result = hasher.finalize();
-        format!("{:x}", result)[..8].to_string()
+        result[..4].iter().map(|b| format!("{:02x}", b)).collect()
     }
 
     /// Create a snapshot of the current running cluster

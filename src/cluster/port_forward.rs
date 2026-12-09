@@ -405,15 +405,12 @@ fn parse_k8s_port_forward(cmdline: &str, listening_port: u16) -> Option<ActivePo
     // If no target found but we have a k8s-related process, use a generic target
     if target.is_empty() {
         // Try to extract binary name as hint
-        if let Some(bin) = parts.first() {
-            let bin_name = bin.rsplit('/').next().unwrap_or(bin);
-            if bin_name.is_empty() || bin_name == "kubectl" {
-                return None; // Need more info
-            }
-            target = format!("via {}", bin_name);
-        } else {
-            return None;
+        let bin = parts.first()?;
+        let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+        if bin_name.is_empty() || bin_name == "kubectl" {
+            return None; // Need more info
         }
+        target = format!("via {}", bin_name);
     }
 
     Some(ActivePortForward {

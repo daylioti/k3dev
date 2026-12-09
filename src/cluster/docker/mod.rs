@@ -20,13 +20,14 @@ use anyhow::{anyhow, Context, Result};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
     ContainerConfig, ContainerCreateBody, ContainerSummary, HostConfig, HostConfigCgroupnsModeEnum,
-    Mount, MountBindOptions, MountBindOptionsPropagationEnum, MountTypeEnum, NetworkConnectRequest,
+    Mount, MountBindOptions, MountBindOptionsPropagationEnum, MountType, NetworkConnectRequest,
     NetworkCreateRequest, NetworkDisconnectRequest, PortBinding, PortMap, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CommitContainerOptions, CreateContainerOptions, CreateImageOptions, InspectContainerOptions,
-    InspectNetworkOptions, ListContainersOptions, ListImagesOptions, RemoveContainerOptions,
-    RemoveImageOptions, RemoveVolumeOptions, StartContainerOptions, StopContainerOptions,
+    InspectImageOptions, InspectNetworkOptions, ListContainersOptions, ListImagesOptions,
+    RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, StartContainerOptions,
+    StopContainerOptions,
 };
 use bollard::ClientVersion;
 use bollard::Docker;
@@ -65,15 +66,19 @@ impl DockerManager {
         // If the socket file exists on disk, connect directly to it.
         // This handles Docker Desktop on macOS (~/.docker/run/docker.sock)
         // and other non-default socket locations.
+        //
+        // `connect_with_host` leaves requests unversioned, so the daemon answers
+        // at its own API version until `negotiate_api_version` pins one. An
+        // explicit version is sent as a `/vX.Y` path prefix, which every daemon
+        // older than that version rejects.
         if socket_path.exists() {
             let uri = format!("unix://{}", socket_path.display());
-            return Docker::connect_with_socket(&uri, 120, bollard::API_DEFAULT_VERSION)
-                .with_context(|| {
-                    format!(
-                        "Failed to connect to Docker socket at {}",
-                        socket_path.display()
-                    )
-                });
+            return Docker::connect_with_host(&uri).with_context(|| {
+                format!(
+                    "Failed to connect to Docker socket at {}",
+                    socket_path.display()
+                )
+            });
         }
 
         // For TCP/remote Docker or when socket path is a placeholder,
@@ -288,7 +293,7 @@ impl DockerManager {
             .start_container(name, None::<StartContainerOptions>)
             .await
         {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             Err(e) => Err(self.start_error(name, e).await),
         }
     }
@@ -369,6 +374,7 @@ impl DockerManager {
                 }),
             )
             .await
+            .map(|_| ())
             .with_context(|| format!("Failed to stop container {}", name))
     }
 
@@ -1059,13 +1065,16 @@ impl DockerManager {
 
     /// Check if an image exists locally
     pub async fn image_exists(&self, image: &str) -> bool {
-        self.client.inspect_image(image).await.is_ok()
+        self.client
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .is_ok()
     }
 
     /// Get the architecture of a Docker image (e.g., "amd64", "arm64")
     pub async fn get_image_architecture(&self, image: &str) -> Option<String> {
         self.client
-            .inspect_image(image)
+            .inspect_image(image, None::<InspectImageOptions>)
             .await
             .ok()
             .and_then(|info| info.architecture)
@@ -1143,7 +1152,11 @@ impl DockerManager {
 
     /// Get labels from a Docker image
     pub async fn get_image_labels(&self, image: &str) -> HashMap<String, String> {
-        match self.client.inspect_image(image).await {
+        match self
+            .client
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+        {
             Ok(info) => info.config.and_then(|c| c.labels).unwrap_or_default(),
             Err(_) => HashMap::new(),
         }
@@ -1309,7 +1322,7 @@ impl DockerManager {
                 mounts.push(Mount {
                     target: Some(dst.clone()),
                     source: Some(src.clone()),
-                    typ: Some(MountTypeEnum::BIND),
+                    typ: Some(MountType::BIND),
                     bind_options: Some(MountBindOptions {
                         propagation: Some(propagation),
                         ..Default::default()
@@ -1321,7 +1334,7 @@ impl DockerManager {
                 mounts.push(Mount {
                     target: Some(dst.clone()),
                     source: Some(src.clone()),
-                    typ: Some(MountTypeEnum::BIND),
+                    typ: Some(MountType::BIND),
                     ..Default::default()
                 });
             }
@@ -2166,5 +2179,36 @@ mod tests {
         // Other errors pass through untouched
         let other = name_port_settings(anyhow!("boom"), |_| api_port());
         assert_eq!(other.to_string(), "boom");
+    }
+
+    /// A request carrying a `/vX.Y` prefix is rejected by any daemon older than
+    /// that API version, so a client that has not negotiated must leave it off
+    #[tokio::test]
+    async fn requests_are_unversioned_before_negotiation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let socket =
+            std::env::temp_dir().join(format!("k3dev-unversioned-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let daemon = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buf[..n]).into_owned()
+        });
+
+        let docker = DockerManager::new(socket.clone()).unwrap();
+        let _ = docker.client.ping().await;
+        let request = daemon.await.unwrap();
+        let _ = std::fs::remove_file(&socket);
+
+        assert_eq!(request.split_whitespace().nth(1), Some("/_ping"));
     }
 }

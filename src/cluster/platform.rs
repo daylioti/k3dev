@@ -485,8 +485,9 @@ impl PlatformInfo {
         // Try the detected socket path first (handles Docker contexts, Desktop, etc.)
         let socket_path = Self::find_docker_socket_sync();
         if socket_path.exists() {
+            // Unversioned requests, as in DockerManager::connect
             let uri = format!("unix://{}", socket_path.display());
-            return Docker::connect_with_socket(&uri, 120, bollard::API_DEFAULT_VERSION);
+            return Docker::connect_with_host(&uri);
         }
         // Fallback to DOCKER_HOST env var or bollard defaults
         Docker::connect_with_defaults()

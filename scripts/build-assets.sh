@@ -19,7 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 AGENT_DIR="$PROJECT_DIR/agent"
 ASSETS_DIR="$PROJECT_DIR/assets"
-SOCAT_VERSION="1.8.0.2"
+SOCAT_VERSION="1.8.1.3"
 
 mkdir -p "$ASSETS_DIR"
 

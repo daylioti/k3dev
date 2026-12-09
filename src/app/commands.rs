@@ -82,7 +82,7 @@ impl App {
         let mut recorded: Vec<_> = crate::cluster::config_registry::all().into_iter().collect();
         // Most recently opened first — the cluster you were just on is the one
         // you are most likely to bounce back to.
-        recorded.sort_by(|a, b| b.1.last_used.cmp(&a.1.last_used));
+        recorded.sort_by_key(|a| std::cmp::Reverse(a.1.last_used));
 
         let entries: Vec<SwitcherEntry> = recorded
             .into_iter()

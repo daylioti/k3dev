@@ -2,7 +2,7 @@ name: Build Assets
 
 # Builds and publishes pre-built socat binaries to a GitHub release.
 # Run this manually when updating the socat version.
-# The release tag (e.g. socat-1.8.0.3) is used by build.rs to download binaries.
+# The release tag (e.g. socat-1.8.1.3) is used by build.rs to download binaries.
 
 on:
   workflow_dispatch:
@@ -10,7 +10,7 @@ on:
       socat_version:
         description: 'Socat version to build'
         required: true
-        default: '1.8.0.3'
+        default: '1.8.1.3'
 
 jobs:
   build-socat:
@@ -27,13 +27,13 @@ jobs:
     steps:
       - name: Set up QEMU
         if: matrix.arch == 'aarch64'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Build socat ${{ inputs.socat_version }} for ${{ matrix.arch }}
         run: |
           docker run --rm --platform ${{ matrix.platform }} \
             -v "$PWD:/out" \
-            alpine:3.21 sh -c "
+            alpine:3.25 sh -c "
               apk add -q build-base linux-headers && \
               wget -q http://www.dest-unreach.org/socat/download/socat-${{ inputs.socat_version }}.tar.gz \
                 -O /tmp/socat.tar.gz && \
@@ -51,7 +51,7 @@ jobs:
           ls -lh socat-${{ matrix.arch }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: socat-${{ matrix.arch }}
           path: socat-${{ matrix.arch }}
@@ -65,7 +65,7 @@ jobs:
 
     steps:
       - name: Download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: assets
 
@@ -80,7 +80,7 @@ jobs:
           ls -lh
 
       - name: Create or update release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: socat-${{ inputs.socat_version }}
           name: "socat ${{ inputs.socat_version }} (pre-built static binaries)"

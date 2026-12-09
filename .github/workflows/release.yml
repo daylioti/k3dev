@@ -34,7 +34,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set crate version from tag
         run: |
@@ -45,7 +45,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.93"
+          toolchain: "1.100"
           targets: ${{ matrix.target }},x86_64-unknown-linux-musl
 
       - name: Install cross-compilation tools
@@ -67,7 +67,7 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -82,12 +82,12 @@ jobs:
 
       - name: Set up QEMU
         if: contains(matrix.target, 'aarch64')
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Prepare embedded assets
         run: |
           mkdir -p assets
-          SOCAT_VERSION="1.8.0.3"
+          SOCAT_VERSION="1.8.1.3"
 
           # Build k3dev-agent for x86_64 natively (build.rs handles this too,
           # but pre-building avoids redundant work during cross compilation)
@@ -122,7 +122,7 @@ jobs:
             echo "Building socat ${SOCAT_VERSION} for ${SOCAT_ARCH} via Docker..."
             docker run --rm --platform "${PLATFORM}" \
               -v "$PWD/assets:/out" \
-              alpine:3.21 sh -c "
+              alpine:3.25 sh -c "
                 apk add -q build-base linux-headers && \
                 wget -q http://www.dest-unreach.org/socat/download/socat-${SOCAT_VERSION}.tar.gz \
                   -O /tmp/socat.tar.gz && \
@@ -198,7 +198,7 @@ jobs:
           chmod +x dist/${{ matrix.artifact }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
@@ -220,7 +220,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set crate version from tag
         run: |
@@ -231,11 +231,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.93"
+          toolchain: "1.100"
           targets: ${{ matrix.target }}
 
       - name: Cache cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -258,7 +258,7 @@ jobs:
           chmod +x dist/${{ matrix.artifact }}
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}
@@ -274,7 +274,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # Full history + tags so the release-notes script can diff the range
           # between the previous tag and this one.
@@ -287,7 +287,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
 
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -304,7 +304,7 @@ jobs:
           ls -la release/
 
       - name: Create Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: false
           prerelease: ${{ contains(github.ref, '-rc') || contains(github.ref, '-beta') || contains(github.ref, '-alpha') }}
