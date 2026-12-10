@@ -90,7 +90,7 @@ pub async fn watch_cluster_commands(
         if listing.is_some() || sent.as_ref() == Some(&documents) {
             continue;
         }
-        let commands = collect(&documents, &placeholders, settings.allow_host);
+        let commands = collect(&documents, &placeholders, &settings);
         if tx.send(commands).await.is_err() {
             return;
         }
@@ -117,14 +117,22 @@ fn command_documents(cm: &ConfigMap) -> BTreeMap<String, String> {
 fn collect(
     documents: &Documents,
     placeholders: &HashMap<String, String>,
-    allow_host: bool,
+    settings: &ClusterCommandsConfig,
 ) -> ClusterCommands {
+    // Only what the config file chose to share, whatever names a document
+    // declares
+    let shared: HashMap<String, String> = placeholders
+        .iter()
+        .filter(|(name, _)| settings.share_placeholders.contains(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+
     let mut commands = ClusterCommands::default();
     for ((namespace, name), docs) in documents {
         for (key, content) in docs {
-            let parsed = parse_commands_document(content, placeholders).and_then(|groups| {
+            let parsed = parse_commands_document(content, &shared).and_then(|groups| {
                 for group in &groups {
-                    check_allowed(&group.commands, allow_host)?;
+                    check_allowed(&group.commands, settings.allow_host)?;
                 }
                 Ok(groups)
             });
@@ -256,7 +264,7 @@ commands:
                 ("team", "a-tools", "commands.yaml", first),
             ]),
             &HashMap::new(),
-            false,
+            &ClusterCommandsConfig::default(),
         );
 
         assert!(commands.errors.is_empty());
@@ -275,7 +283,7 @@ commands:
                 ("shop", "commands", "shop.yaml", SHOP),
             ]),
             &HashMap::new(),
-            false,
+            &ClusterCommandsConfig::default(),
         );
 
         assert_eq!(commands.groups.len(), 1);
@@ -292,7 +300,7 @@ commands:
         let commands = collect(
             &documents(&[("shop", "commands", "shop.yaml", SHOP)]),
             &HashMap::new(),
-            false,
+            &ClusterCommandsConfig::default(),
         );
 
         let shell = &commands.groups[0].commands[0];
@@ -306,6 +314,13 @@ commands:
         let admin = &commands.groups[0].commands[1];
         let target = admin.exec.as_ref().unwrap().target.as_kubernetes().unwrap();
         assert_eq!(target.namespace, "kube-system");
+    }
+
+    fn allow_host() -> ClusterCommandsConfig {
+        ClusterCommandsConfig {
+            allow_host: true,
+            ..Default::default()
+        }
     }
 
     const HOST: &str = r#"
@@ -330,7 +345,7 @@ commands:
     fn host_targets_need_the_config_files_consent() {
         let docs = documents(&[("shop", "commands", "host.yaml", HOST)]);
 
-        let refused = collect(&docs, &HashMap::new(), false);
+        let refused = collect(&docs, &HashMap::new(), &ClusterCommandsConfig::default());
         assert!(refused.groups.is_empty());
         assert_eq!(refused.errors.len(), 1);
         assert!(
@@ -344,7 +359,7 @@ commands:
             refused.errors[0]
         );
 
-        let allowed = collect(&docs, &HashMap::new(), true);
+        let allowed = collect(&docs, &HashMap::new(), &allow_host());
         assert!(allowed.errors.is_empty(), "{:?}", allowed.errors);
         assert_eq!(allowed.groups.len(), 1);
     }
@@ -356,7 +371,7 @@ commands:
             ("shop", "commands", "shop.yaml", SHOP),
         ]);
         // Even with host targets allowed: these run unattended
-        let commands = collect(&docs, &HashMap::new(), true);
+        let commands = collect(&docs, &HashMap::new(), &allow_host());
 
         assert_eq!(commands.errors.len(), 1);
         assert!(
@@ -366,6 +381,41 @@ commands:
         );
         assert_eq!(commands.groups.len(), 1);
         assert_eq!(commands.groups[0].commands.len(), 2);
+    }
+
+    const SYNC: &str = r#"
+placeholders:
+  ns: "shop"
+  token: "none"
+commands:
+  - name: "Shop"
+    commands:
+      - name: "Sync"
+        exec:
+          target: { selector: "app=shop" }
+          cmd: "sync @ns @token @home"
+"#;
+
+    #[test]
+    fn config_file_placeholders_reach_cluster_commands_only_when_shared() {
+        let docs = documents(&[("shop", "commands", "sync.yaml", SYNC)]);
+        let placeholders = HashMap::from([
+            ("ns".to_string(), "shop-dev".to_string()),
+            ("token".to_string(), "secret".to_string()),
+            ("home".to_string(), "/home/dev".to_string()),
+        ]);
+        let settings = ClusterCommandsConfig {
+            share_placeholders: vec!["ns".to_string()],
+            ..Default::default()
+        };
+
+        let commands = collect(&docs, &placeholders, &settings);
+
+        assert!(commands.errors.is_empty(), "{:?}", commands.errors);
+        let sync = &commands.groups[0].commands[0];
+        // Shared: the config file's value. Not shared: the document's own
+        // default, or an input prompt when it has none.
+        assert_eq!(sync.exec.as_ref().unwrap().cmd, "sync shop-dev none @home");
     }
 
     #[test]

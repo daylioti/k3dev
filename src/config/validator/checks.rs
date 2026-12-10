@@ -99,6 +99,14 @@ impl<'a> ConfigValidator<'a> {
         for group in &self.config.commands {
             self.collect_placeholder_usage(&group.commands, &mut used_placeholders);
         }
+        // Shared with the cluster's commands, which this file can't see
+        used_placeholders.extend(
+            self.config
+                .cluster_commands
+                .share_placeholders
+                .iter()
+                .cloned(),
+        );
 
         // Report unused placeholders
         for name in self.config.placeholders.keys() {
