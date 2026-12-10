@@ -10,7 +10,7 @@ Running `k3dev` with no arguments launches the interactive TUI (or, when started
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 
-Config resolution (when `--config` is not provided) follows the same order as the TUI: `./k3dev.yml` → `~/.config/k3dev/config.yml` → `/etc/k3dev/config.yml`.
+Config resolution (when `--config` is not provided) follows the same order as the TUI: `./k3dev.yml` → `~/.config/k3dev/config.yml` → `/etc/k3dev/config.yml`. `k3dev start` also knows the global copies of cluster configs: see [Global cluster configs](CONFIGURATION.md#global-cluster-configs).
 
 ## Desktop App
 
@@ -26,7 +26,8 @@ See [DESKTOP.md](DESKTOP.md).
 
 | Command | Description |
 |---------|-------------|
-| `k3dev start` | Start the cluster (uses a snapshot if available). |
+| `k3dev start` | Start the cluster (uses a snapshot if available). Outside a project with no `--config`, pick it from the clusters with a global config. A project's config is copied to the global configs on start; when the copy differs, you are asked whether to update it. |
+| `k3dev start <cluster>` | Start a cluster from its global config, from any directory. |
 | `k3dev stop` | Stop the running cluster container. |
 | `k3dev restart` | Stop then start the cluster. |
 | `k3dev destroy` | Delete the cluster: k3s container, pod containers, volumes (all PV data), network and kubeconfig entries. Snapshot images are kept, so the next start restores cluster state from a matching snapshot. |
@@ -102,6 +103,9 @@ k3dev start && k3dev logs my-app -f
 # Use an alternate config file for a second cluster
 k3dev -c ./ci.k3dev.yml start
 k3dev -c ./ci.k3dev.yml diagnostics
+
+# Start a cluster started once from its project, from anywhere
+k3dev start projecta
 
 # Shell into the first drupal pod in the `web` namespace
 k3dev exec drupal-0 -n web --cmd /bin/bash

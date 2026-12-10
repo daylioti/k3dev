@@ -62,28 +62,9 @@ impl ConfigLoader {
             return Err(anyhow!("Config file not found: {}", path.display()));
         }
 
-        // Search in standard locations
-        let mut search_paths = vec![PathBuf::from("./k3dev.yml"), PathBuf::from("./k3dev.yaml")];
-
-        // Add user config directory
-        if let Some(config_dir) = dirs::config_dir() {
-            search_paths.push(config_dir.join("k3dev").join("config.yml"));
-            search_paths.push(config_dir.join("k3dev").join("config.yaml"));
-        }
-
-        // Add system config (Linux only)
-        if cfg!(target_os = "linux") {
-            search_paths.push(PathBuf::from("/etc/k3dev/config.yml"));
-            search_paths.push(PathBuf::from("/etc/k3dev/config.yaml"));
-        }
-
-        for path in search_paths {
-            if path.exists() {
-                return Ok(path);
-            }
-        }
-
-        Err(anyhow!("No configuration file found in standard locations"))
+        local_config_file()
+            .or_else(global_config_file)
+            .ok_or_else(|| anyhow!("No configuration file found in standard locations"))
     }
 
     /// Replace @placeholder patterns with values from placeholders map
@@ -265,6 +246,29 @@ impl ConfigLoader {
 
         Ok(())
     }
+}
+
+/// The project's config: `./k3dev.yml` (or `.yaml`) in the working directory
+pub fn local_config_file() -> Option<PathBuf> {
+    ["./k3dev.yml", "./k3dev.yaml"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.exists())
+}
+
+/// The config used outside a project: the user's, else the system's (Linux
+/// only)
+pub fn global_config_file() -> Option<PathBuf> {
+    let mut search_paths = Vec::new();
+    if let Some(config_dir) = dirs::config_dir() {
+        search_paths.push(config_dir.join("k3dev").join("config.yml"));
+        search_paths.push(config_dir.join("k3dev").join("config.yaml"));
+    }
+    if cfg!(target_os = "linux") {
+        search_paths.push(PathBuf::from("/etc/k3dev/config.yml"));
+        search_paths.push(PathBuf::from("/etc/k3dev/config.yaml"));
+    }
+    search_paths.into_iter().find(|path| path.exists())
 }
 
 /// Parse a document holding `commands:` and optionally `placeholders:`, in the

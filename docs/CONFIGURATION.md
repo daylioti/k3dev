@@ -13,6 +13,9 @@ k3dev loads the first file it finds, in order:
 
 If none exist, built-in defaults are used. Format is YAML.
 
+`k3dev start` can also start any cluster from its global copy; see
+[Global cluster configs](#global-cluster-configs).
+
 ## Full example
 
 ```yaml
@@ -417,6 +420,44 @@ switched to until you open or start it once with `k3dev -c <file>`.
 
 Deleting `~/.k3dev/configs.json` only empties the switcher list; it has no
 effect on the clusters themselves.
+
+### Global cluster configs
+
+`k3dev start` keeps a global copy of the config it starts from, one file per
+cluster name, in `~/.config/k3dev/clusters/<cluster_name>.yml`
+(`~/Library/Application Support/k3dev/clusters/` on macOS). A cluster started
+once from its project can then be started from any directory:
+
+```bash
+cd ~/src/projecta && k3dev start   # copies ./k3dev.yml as "projecta"
+cd ~ && k3dev start projecta       # starts it from the copy
+cd ~ && k3dev start                # no k3dev.yml here: pick a cluster
+```
+
+- **Copies merge by cluster name.** A config whose cluster has no copy yet is
+  copied without asking. The copies of other clusters are left alone.
+- **A changed config asks first.** When a cluster already has a copy and the
+  config you start from differs, because you edited it or because it is
+  another file that uses the same `cluster_name`, `k3dev start` lists the
+  sections that changed and asks before replacing the copy (Enter means yes).
+  The start itself always uses the config you started from. Without a terminal
+  to ask on, the copy is left as it is.
+- **Only project configs are copied.** Configs already in `~/.config/k3dev/`
+  or `/etc/k3dev/` are global already.
+- **A copy runs from its project.** A copy's first line records the file it
+  came from. Hooks and host commands resolve relative paths against the
+  working directory, so a start from the copy runs from that file's
+  directory, as a start in the project would.
+- **Picking.** `k3dev start` with no `k3dev.yml` in the directory and no
+  `--config` lists the copies and `~/.config/k3dev/config.yml` to pick from
+  (by number or name). If there is only one, it starts without asking. With
+  several and no terminal, it fails and asks you to name one:
+  `k3dev start <cluster>`.
+
+Only `start` reads the copies. `stop`, `restart` and the other subcommands
+still use the normal file lookup, so outside the project use
+`k3dev -c ~/.config/k3dev/clusters/<cluster_name>.yml stop`. Delete a copy to
+drop a cluster from the list.
 
 ### Kubeconfig
 
