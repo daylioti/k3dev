@@ -59,6 +59,16 @@ infrastructure:
   #   # Only keeps the snapshot matching current config
   #   snapshot_auto_cleanup: true  # DEFAULT: true
 
+  # =============================================================================
+  # Resource Limits (optional)
+  # =============================================================================
+  # Hard caps for everything the cluster runs (k3s and all pods together).
+  # Omit a limit for none. See docs/CONFIGURATION.md "Resource limits".
+  #
+  # limits:
+  #   cpu: 4          # cores (4, 2.5) or millicores ("1500m")
+  #   memory: "8Gi"   # "8Gi" / "8G" / "512Mi" or bytes
+
 # =============================================================================
 # Logging Configuration (optional)
 # =============================================================================

@@ -174,6 +174,23 @@ impl DockerManager {
         false
     }
 
+    /// CPUs and memory (bytes) of the machine the daemon runs on: the host, or
+    /// the VM of Docker Desktop. This is what each cluster's kubelet reports as
+    /// its node's capacity.
+    pub async fn host_capacity(&self) -> Result<(u64, u64)> {
+        let info = self
+            .client
+            .info()
+            .await
+            .context("Failed to read Docker system info")?;
+        match (info.ncpu, info.mem_total) {
+            (Some(cpus), Some(memory)) if cpus > 0 && memory > 0 => {
+                Ok((cpus as u64, memory as u64))
+            }
+            _ => Err(anyhow!("Docker reported no CPU count or memory size")),
+        }
+    }
+
     /// Check that Docker's cgroup driver is cgroupfs (required for k3s-in-docker).
     /// k3s runs inside a container without systemd, so kubelet cannot use the
     /// systemd cgroup manager. Docker and kubelet must use the same driver.
@@ -493,7 +510,7 @@ impl DockerManager {
 
     /// Does this container's kubelet-assigned cgroup parent sit under `cgroup_root`?
     /// This is the only cluster discriminator available on a shared daemon.
-    async fn container_in_cgroup_root(&self, name: &str, cgroup_root: &str) -> bool {
+    pub(crate) async fn container_in_cgroup_root(&self, name: &str, cgroup_root: &str) -> bool {
         let root = format!("/{}", cgroup_root.trim_start_matches('/'));
         match self
             .client
@@ -1380,6 +1397,7 @@ impl DockerManager {
                 Some(config.security_opt.clone())
             },
             auto_remove: if config.auto_remove { Some(true) } else { None },
+            cgroup_parent: config.cgroup_parent.clone(),
             ..Default::default()
         };
 
@@ -1513,6 +1531,8 @@ pub struct ContainerRunConfig {
     pub labels: HashMap<String, String>,
     /// Auto-remove the container when it exits
     pub auto_remove: bool,
+    /// Cgroup to create the container under instead of Docker's own
+    pub cgroup_parent: Option<String>,
 }
 
 /// Docker could not publish one of a container's host ports at start.

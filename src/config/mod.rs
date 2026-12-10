@@ -14,6 +14,7 @@ pub use timeouts::{RefreshConfig, RefreshScheduler, RefreshTask};
 pub use types::{
     ClusterCommandsConfig, CommandEntry, CommandGroup, Config, ExecConfig, ExecutionTarget,
     HookCommand, HookEvent, HooksConfig, InfoBlock, InfrastructureConfig, InputDefinition,
-    InputSpec, KeybindingsConfig, LoggingConfig, SpeedupConfig, UiConfig, VisibleCheck,
+    InputSpec, KeybindingsConfig, LoggingConfig, ResourceLimits, SpeedupConfig, UiConfig,
+    VisibleCheck,
 };
 pub use validator::ConfigValidator;

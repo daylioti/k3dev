@@ -18,6 +18,7 @@ A TUI and desktop app for managing local K3s clusters in Docker — one binary.
 - **Ingress Management** - View endpoints with health checks and `/etc/hosts` integration
 - **Custom Commands** - Hierarchical command menus with placeholders and keybind shortcuts, from the config file and from labelled ConfigMaps in the cluster (watched live)
 - **Resource Monitoring** - CPU and memory stats for containers and pods
+- **Resource Limits** - Hard CPU and memory caps per cluster (k3s and every pod together), with pod usage shown as a share of them
 - **Hooks** - Run shell commands on `on_cluster_available` / `on_services_deployed` / `on_snapshot_created`
 - **Docker Passthrough** - `k3dev docker ...` targets the cluster's Docker daemon
 - **Themes** - Fallout, Cyberpunk, and Nord

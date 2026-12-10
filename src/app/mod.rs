@@ -379,6 +379,9 @@ impl App {
         let mut command_palette = CommandPalette::with_theme(theme);
         command_palette.load_custom_commands(&config.commands, &hidden_command_paths);
 
+        let mut pod_stats = PodStats::with_theme(theme);
+        pod_stats.set_cluster_limits(cluster_config.limits);
+
         let mut action_bar = ActionBar::with_theme(theme);
         action_bar.set_cluster_name(Some(cluster_config.cluster_name.clone()));
         action_bar.set_config_path(config_file_path.clone());
@@ -404,7 +407,7 @@ impl App {
             menu,
             output,
             output_popup: OutputPopup::with_theme(theme),
-            pod_stats: PodStats::with_theme(theme),
+            pod_stats,
             input_form: InputForm::with_theme(theme),
             help_overlay,
             command_palette,
@@ -1032,23 +1035,11 @@ impl App {
             } else {
                 ratatui::widgets::BorderType::Rounded
             };
-            let title = if focused {
-                " \u{25b6} Pods \u{25c0} "
-            } else {
-                "   Pods "
-            };
-            let title_style = if focused {
-                self.styles
-                    .title
-                    .add_modifier(ratatui::style::Modifier::BOLD)
-            } else {
-                self.styles.normal_text
-            };
             let block = ratatui::widgets::Block::default()
                 .borders(ratatui::widgets::Borders::ALL)
                 .border_type(border_type)
                 .border_style(border_style)
-                .title(ratatui::text::Span::styled(title, title_style));
+                .title(self.pod_stats.title_line(focused));
 
             let inner = block.inner(layout.pod_stats);
             frame.render_widget(block, layout.pod_stats);

@@ -14,6 +14,7 @@ use ratatui::{
 };
 
 use crate::cluster::PullPhase;
+use crate::config::ResourceLimits;
 use crate::ui::styles::Styles;
 use crate::ui::theme::Theme;
 
@@ -30,6 +31,9 @@ const MILLICORES_PER_CORE: f64 = 1000.0;
 
 /// Conversion factor from cpu_percent to millicores (100% = 1000m)
 const CPU_PERCENT_TO_MILLICORES: f64 = 10.0;
+
+/// Bytes per MB, as the stats report memory
+const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 
 /// Pull progress for a single container within a pod
 #[derive(Debug, Clone, Default)]
@@ -137,6 +141,8 @@ pub struct PodStats {
     styles: Styles,
     /// Pod names that should be highlighted (e.g., targets of selected menu command)
     highlighted_pods: HashSet<String>,
+    /// The cluster's own limits: pod usage is shown against these when set
+    cluster_limits: ResourceLimits,
 }
 
 impl PodStats {
@@ -151,7 +157,60 @@ impl PodStats {
             selected_index: 0,
             styles: Styles::from_theme(theme),
             highlighted_pods: HashSet::new(),
+            cluster_limits: ResourceLimits::default(),
         }
+    }
+
+    /// Show pod usage against the cluster's limits, and the cluster's total
+    /// in the title; an unset limit keeps showing usage against the pod's own
+    pub fn set_cluster_limits(&mut self, limits: ResourceLimits) {
+        self.cluster_limits = limits;
+    }
+
+    /// The panel title: with cluster limits, followed by what all running
+    /// pods use of them, e.g. "Pods · CPU 1250m/4c 31% · RAM 3.1G/8G 39%"
+    pub fn title_line(&self, focused: bool) -> Line<'static> {
+        let (title, title_style) = if focused {
+            (" ▶ Pods ◀ ", self.styles.title.add_modifier(Modifier::BOLD))
+        } else {
+            ("   Pods ", self.styles.normal_text)
+        };
+        let mut spans = vec![Span::styled(title, title_style)];
+
+        let running = || {
+            self.pods
+                .iter()
+                .filter(|p| matches!(p.state, PodState::Running))
+        };
+        let mut usage = Vec::new();
+        if let Some(limit) = self.cluster_limits.cpu_millicores {
+            let used: f64 = running()
+                .map(|p| p.cpu_percent * CPU_PERCENT_TO_MILLICORES)
+                .sum();
+            usage.push(format!(
+                "CPU {}/{} {:.0}%",
+                format_cpu_value(used),
+                format_cpu_value(limit as f64),
+                used / limit as f64 * 100.0
+            ));
+        }
+        if let Some(limit) = self.cluster_limits.memory_bytes {
+            let limit_mb = limit as f64 / BYTES_PER_MB;
+            let used: f64 = running().map(|p| p.memory_used_mb).sum();
+            usage.push(format!(
+                "RAM {}/{} {:.0}%",
+                format_memory_short(used),
+                format_memory_short(limit_mb),
+                used / limit_mb * 100.0
+            ));
+        }
+        if !usage.is_empty() {
+            spans.push(Span::styled(
+                format!("· {} ", usage.join(" · ")),
+                self.styles.muted_text,
+            ));
+        }
+        Line::from(spans)
     }
 
     pub fn set_pods(&mut self, pods: Vec<PodStat>) {
@@ -277,23 +336,11 @@ impl PodStats {
             BorderType::Rounded
         };
 
-        let title = if focused {
-            " ▶ Pods ◀ "
-        } else {
-            "   Pods "
-        };
-
-        let title_style = if focused {
-            self.styles.title.add_modifier(Modifier::BOLD)
-        } else {
-            self.styles.normal_text
-        };
-
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(border_type)
             .border_style(border_style)
-            .title(Span::styled(title, title_style));
+            .title(self.title_line(focused));
 
         let inner = block.inner(area);
         frame.render_widget(block, area);
@@ -421,13 +468,8 @@ impl PodStats {
             // Build lines based on pod state (may produce multiple lines for Pulling)
             let lines: Vec<Line> = match &pod.state {
                 PodState::Running => {
-                    // Running state: show CPU/RAM bars (existing behavior)
-                    let has_cpu_limit = pod.has_cpu_limit();
-                    let cpu_bar_percent = if has_cpu_limit {
-                        pod.cpu_percent_of_limit()
-                    } else {
-                        pod.cpu_percent.min(100.0)
-                    };
+                    let (cpu_bar_percent, cpu_label) =
+                        cpu_gauge(pod, self.cluster_limits.cpu_millicores);
                     let cpu_base_style = if cpu_bar_percent > 80.0 {
                         self.styles.error_text
                     } else if cpu_bar_percent > 50.0 {
@@ -436,8 +478,8 @@ impl PodStats {
                         self.styles.success_text
                     };
 
-                    let has_mem_limit = pod.has_memory_limit();
-                    let mem_percent = pod.memory_percent();
+                    let (mem_percent, mem_label) =
+                        memory_gauge(pod, self.cluster_limits.memory_bytes);
                     let mem_base_style = if mem_percent > 80.0 {
                         self.styles.error_text
                     } else if mem_percent > 50.0 {
@@ -446,21 +488,11 @@ impl PodStats {
                         self.styles.success_text
                     };
 
-                    let cpu_label = format_cpu_display(
-                        pod.cpu_percent,
-                        pod.cpu_limit_millicores,
-                        has_cpu_limit,
-                    );
                     let cpu_filled_style = Style::default()
                         .fg(self.styles.palette.background)
                         .bg(cpu_base_style.fg.unwrap_or(ratatui::style::Color::Green));
                     let cpu_empty_style = self.styles.muted_text;
 
-                    let mem_label = format_memory_display(
-                        pod.memory_used_mb,
-                        pod.memory_limit_mb,
-                        has_mem_limit,
-                    );
                     let mem_filled_style = Style::default()
                         .fg(self.styles.palette.background)
                         .bg(mem_base_style.fg.unwrap_or(ratatui::style::Color::Green));
@@ -896,6 +928,65 @@ fn format_memory_display(used_mb: f64, limit_mb: f64, has_limit: bool) -> String
     }
 }
 
+/// A running pod's CPU bar fill (percent) and label: against the cluster's
+/// limit when it has one ("250m 6%"), else against the pod's own limit or,
+/// without one, a core
+fn cpu_gauge(pod: &PodStat, cluster_limit_millicores: Option<u64>) -> (f64, String) {
+    if let Some(limit) = cluster_limit_millicores {
+        let used = pod.cpu_percent * CPU_PERCENT_TO_MILLICORES;
+        let percent = used / limit as f64 * 100.0;
+        return (
+            percent,
+            format!("{} {:.0}%", format_cpu_value(used), percent),
+        );
+    }
+    let has_limit = pod.has_cpu_limit();
+    let percent = if has_limit {
+        pod.cpu_percent_of_limit()
+    } else {
+        pod.cpu_percent.min(100.0)
+    };
+    let label = format_cpu_display(pod.cpu_percent, pod.cpu_limit_millicores, has_limit);
+    (percent, label)
+}
+
+/// A running pod's memory bar fill (percent) and label: against the
+/// cluster's limit when it has one ("512M 6%"), else against the pod's own
+fn memory_gauge(pod: &PodStat, cluster_limit_bytes: Option<u64>) -> (f64, String) {
+    if let Some(limit) = cluster_limit_bytes {
+        let percent = pod.memory_used_mb / (limit as f64 / BYTES_PER_MB) * 100.0;
+        return (
+            percent,
+            format!(
+                "{} {:.0}%",
+                format_memory_short(pod.memory_used_mb),
+                percent
+            ),
+        );
+    }
+    let label = format_memory_display(
+        pod.memory_used_mb,
+        pod.memory_limit_mb,
+        pod.has_memory_limit(),
+    );
+    (pod.memory_percent(), label)
+}
+
+/// Memory in MB as "512M", or "3.1G" from one GiB up
+fn format_memory_short(mb: f64) -> String {
+    if mb >= 1024.0 {
+        format!("{}G", trim_zero_decimal(mb / 1024.0))
+    } else {
+        format!("{:.0}M", mb)
+    }
+}
+
+/// One decimal, dropped when it is zero: "3.1", "8"
+fn trim_zero_decimal(value: f64) -> String {
+    let text = format!("{:.1}", value);
+    text.strip_suffix(".0").map(str::to_string).unwrap_or(text)
+}
+
 /// Format CPU display based on whether limit exists
 /// cpu_percent is 100% = 1 core usage (can be >100% for multi-core)
 /// cpu_limit_millicores is in millicores (1000 = 1 core)
@@ -986,6 +1077,75 @@ mod tests {
         let pod = running_pod(0.0, 0.0);
         assert!(!pod.has_cpu_limit());
         assert!(!pod.has_memory_limit());
+    }
+
+    #[test]
+    fn usage_is_a_share_of_the_cluster_limit_when_set() {
+        let mut pod = running_pod(500.0, 256.0);
+        pod.cpu_percent = 25.0; // 250m
+        pod.memory_used_mb = 512.0;
+
+        let (cpu_percent, cpu_label) = cpu_gauge(&pod, Some(4000));
+        assert!((cpu_percent - 6.25).abs() < 0.01);
+        assert_eq!(cpu_label, "250m 6%");
+
+        let (mem_percent, mem_label) = memory_gauge(&pod, Some(8 * 1024 * 1024 * 1024));
+        assert!((mem_percent - 6.25).abs() < 0.01);
+        assert_eq!(mem_label, "512M 6%");
+    }
+
+    #[test]
+    fn usage_without_a_cluster_limit_stays_against_the_pods_own() {
+        let mut pod = running_pod(500.0, 0.0);
+        pod.cpu_percent = 25.0;
+        pod.memory_used_mb = 300.0;
+
+        let (cpu_percent, cpu_label) = cpu_gauge(&pod, None);
+        assert!((cpu_percent - 50.0).abs() < 0.01);
+        assert_eq!(cpu_label, "250m/500m");
+        let (_, mem_label) = memory_gauge(&pod, None);
+        assert!(mem_label.ends_with('∞'));
+    }
+
+    #[test]
+    fn title_sums_running_pods_against_the_cluster_limits() {
+        let mut stats = PodStats::new();
+        stats.set_cluster_limits(ResourceLimits {
+            cpu_millicores: Some(4000),
+            memory_bytes: Some(8 * 1024 * 1024 * 1024),
+        });
+        let mut a = running_pod(0.0, 0.0);
+        a.cpu_percent = 100.0; // 1000m
+        a.memory_used_mb = 2048.0;
+        let mut b = running_pod(0.0, 0.0);
+        b.cpu_percent = 25.0; // 250m
+        b.memory_used_mb = 1126.4;
+        let mut waiting = running_pod(0.0, 0.0);
+        waiting.state = PodState::Waiting {
+            reason: "Pending".into(),
+        };
+        waiting.memory_used_mb = 4096.0;
+        stats.set_pods(vec![a, b, waiting]);
+
+        let title: String = stats
+            .title_line(false)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(title, "   Pods · CPU 1250m/4c 31% · RAM 3.1G/8G 39% ");
+    }
+
+    #[test]
+    fn title_without_limits_is_just_pods() {
+        let stats = PodStats::new();
+        let title: String = stats
+            .title_line(false)
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(title, "   Pods ");
     }
 
     #[test]

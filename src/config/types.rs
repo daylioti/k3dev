@@ -336,6 +336,10 @@ pub struct InfrastructureConfig {
     /// Speedup optimizations configuration
     #[serde(default)]
     pub speedup: SpeedupConfig,
+
+    /// Hard CPU and memory limits for the whole cluster
+    #[serde(default)]
+    pub limits: ResourceLimits,
 }
 
 /// Shared front-router configuration.
@@ -393,6 +397,132 @@ fn default_true() -> bool {
     true
 }
 
+/// Hard CPU and memory limits for a whole cluster: k3s itself and all of its
+/// pods together never use more. An unset limit means none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    /// From cores (`4`, `2.5`) or millicores (`"1500m"`)
+    #[serde(default, rename = "cpu", deserialize_with = "deserialize_cpu_limit")]
+    pub cpu_millicores: Option<u64>,
+
+    /// From a size (`"8Gi"`, `"8G"`, `"512Mi"`) or bytes; units are binary
+    #[serde(
+        default,
+        rename = "memory",
+        deserialize_with = "deserialize_memory_limit"
+    )]
+    pub memory_bytes: Option<u64>,
+}
+
+impl ResourceLimits {
+    pub fn is_set(&self) -> bool {
+        self.cpu_millicores.is_some() || self.memory_bytes.is_some()
+    }
+
+    /// The CPU limit for display, e.g. "4 CPUs" or "1.5 CPUs"
+    pub fn cpu_text(&self) -> Option<String> {
+        self.cpu_millicores.map(|m| {
+            let cores = m as f64 / 1000.0;
+            let unit = if m == 1000 { "CPU" } else { "CPUs" };
+            format!("{} {}", trim_decimal(cores, 2), unit)
+        })
+    }
+
+    /// The memory limit for display, e.g. "8 GiB" or "512 MiB"
+    pub fn memory_text(&self) -> Option<String> {
+        self.memory_bytes.map(format_binary_size)
+    }
+
+    /// Both limits for display, e.g. "4 CPUs, 8 GiB memory"; `None` when
+    /// neither is set
+    pub fn describe(&self) -> Option<String> {
+        match (self.cpu_text(), self.memory_text()) {
+            (Some(cpu), Some(mem)) => Some(format!("{}, {} memory", cpu, mem)),
+            (Some(cpu), None) => Some(cpu),
+            (None, Some(mem)) => Some(format!("{} memory", mem)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// A byte count in GiB, or MiB below one GiB, with at most one decimal
+fn format_binary_size(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = bytes as f64 / MIB;
+    if mib >= 1024.0 {
+        format!("{} GiB", trim_decimal(mib / 1024.0, 1))
+    } else {
+        format!("{} MiB", trim_decimal(mib, 1))
+    }
+}
+
+/// `value` rounded to `decimals`, without trailing zeros
+fn trim_decimal(value: f64, decimals: usize) -> String {
+    let text = format!("{:.*}", decimals, value);
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    }
+}
+
+/// A limit written as a number or as text
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LimitValue {
+    Number(f64),
+    Text(String),
+}
+
+fn deserialize_cpu_limit<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = Option::<LimitValue>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let millicores = match &value {
+        LimitValue::Number(cores) => cores_to_millicores(*cores),
+        LimitValue::Text(text) => parse_cpu_limit(text),
+    };
+    millicores.map(Some).ok_or_else(|| {
+        serde::de::Error::custom("invalid cpu limit: use cores (4, 2.5) or millicores (\"1500m\")")
+    })
+}
+
+fn deserialize_memory_limit<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(value) = Option::<LimitValue>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let bytes = match &value {
+        LimitValue::Number(bytes) if bytes.fract() == 0.0 && *bytes > 0.0 => Some(*bytes as u64),
+        LimitValue::Number(_) => None,
+        LimitValue::Text(text) => crate::capture::parse_bytes(text).filter(|b| *b > 0),
+    };
+    bytes.map(Some).ok_or_else(|| {
+        serde::de::Error::custom(
+            "invalid memory limit: use a size such as \"8Gi\" or \"512Mi\", or bytes",
+        )
+    })
+}
+
+fn parse_cpu_limit(text: &str) -> Option<u64> {
+    let text = text.trim();
+    match text.strip_suffix('m') {
+        Some(millicores) => millicores.parse::<u64>().ok().filter(|m| *m > 0),
+        None => cores_to_millicores(text.parse().ok()?),
+    }
+}
+
+fn cores_to_millicores(cores: f64) -> Option<u64> {
+    let millicores = (cores * 1000.0).round();
+    (cores.is_finite() && millicores >= 1.0).then_some(millicores as u64)
+}
+
 impl InfrastructureConfig {
     /// Get container name derived from cluster name
     pub fn container_name(&self) -> String {
@@ -444,6 +574,7 @@ impl Default for InfrastructureConfig {
             additional_ports: Vec::new(),
             router: RouterConfig::default(),
             speedup: SpeedupConfig::default(),
+            limits: ResourceLimits::default(),
         }
     }
 }
@@ -1132,5 +1263,77 @@ cmd: "uname -s"
     fn explicit_api_port_is_pinned() {
         let infra: InfrastructureConfig = serde_yml::from_str("api_port: 6443").unwrap();
         assert_eq!(infra.api_port, Some(6443));
+    }
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    fn limits(yaml: &str) -> Result<ResourceLimits, serde_yml::Error> {
+        serde_yml::from_str::<InfrastructureConfig>(yaml).map(|infra| infra.limits)
+    }
+
+    #[test]
+    fn limits_are_unset_by_default() {
+        let unset = limits("cluster_name: shop").unwrap();
+        assert_eq!(unset, ResourceLimits::default());
+        assert!(!unset.is_set());
+        assert_eq!(unset.describe(), None);
+    }
+
+    #[test]
+    fn cpu_limit_takes_cores_or_millicores() {
+        for (yaml, millicores) in [
+            ("limits: { cpu: 4 }", 4000),
+            ("limits: { cpu: 2.5 }", 2500),
+            ("limits: { cpu: \"2\" }", 2000),
+            ("limits: { cpu: \"1500m\" }", 1500),
+        ] {
+            assert_eq!(
+                limits(yaml).unwrap().cpu_millicores,
+                Some(millicores),
+                "{yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn memory_limit_takes_sizes_or_bytes() {
+        for (yaml, bytes) in [
+            ("limits: { memory: 8Gi }", 8 * GIB),
+            ("limits: { memory: 8G }", 8 * GIB),
+            ("limits: { memory: 512Mi }", 512 * 1024 * 1024),
+            ("limits: { memory: 1073741824 }", GIB),
+        ] {
+            assert_eq!(limits(yaml).unwrap().memory_bytes, Some(bytes), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn nonsense_limits_are_rejected() {
+        for yaml in [
+            "limits: { cpu: 0 }",
+            "limits: { cpu: -1 }",
+            "limits: { cpu: \"lots\" }",
+            "limits: { memory: 0 }",
+            "limits: { memory: 8 apples }",
+            "limits: { memory: 1.5 }",
+            "limits: { ram: 8Gi }",
+        ] {
+            assert!(limits(yaml).is_err(), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn limits_describe_themselves() {
+        let both = limits("limits: { cpu: 4, memory: 8Gi }").unwrap();
+        assert_eq!(both.describe().as_deref(), Some("4 CPUs, 8 GiB memory"));
+        let cpu = limits("limits: { cpu: \"1000m\" }").unwrap();
+        assert_eq!(cpu.describe().as_deref(), Some("1 CPU"));
+        let memory = limits("limits: { memory: 1536Mi }").unwrap();
+        assert_eq!(memory.describe().as_deref(), Some("1.5 GiB memory"));
+        let small = limits("limits: { memory: 512Mi, cpu: 1.25 }").unwrap();
+        assert_eq!(
+            small.describe().as_deref(),
+            Some("1.25 CPUs, 512 MiB memory")
+        );
     }
 }
