@@ -117,6 +117,11 @@ Configuration is loaded from (in order):
 cp configs/k3dev.example.yml ~/.config/k3dev/config.yml
 ```
 
+`k3dev start` copies a project's config to `~/.config/k3dev/clusters/`, so the
+cluster can later be started from anywhere with `k3dev start <cluster>`. If the
+project's config changed since then, it asks before updating the copy. See
+[Global cluster configs](docs/CONFIGURATION.md#global-cluster-configs).
+
 ### Example
 
 ```yaml
@@ -171,7 +176,8 @@ Running `k3dev` with no arguments launches the TUI. Passing a subcommand runs th
 
 ```bash
 # Cluster lifecycle
-k3dev start              # Start the cluster
+k3dev start              # Start the cluster (outside a project: pick one)
+k3dev start projecta     # Start a cluster from its global config, from anywhere
 k3dev stop               # Stop the cluster
 k3dev restart            # Restart the cluster
 k3dev destroy            # Delete the cluster (snapshots kept)

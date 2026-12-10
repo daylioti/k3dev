@@ -55,8 +55,12 @@ enum CliCommand {
         #[arg(long)]
         uninstall: bool,
     },
-    /// Start the cluster
-    Start,
+    /// Start a cluster: the one named, else the project's (./k3dev.yml),
+    /// else one picked from the global configs
+    Start {
+        /// Cluster to start from its global config, from any directory
+        cluster: Option<String>,
+    },
     /// Stop the cluster
     Stop,
     /// Restart the cluster
@@ -201,7 +205,7 @@ enum CliCommand {
 impl CliCommand {
     fn as_cluster_action(&self) -> Option<ClusterAction> {
         match self {
-            CliCommand::Start => Some(ClusterAction::Start),
+            CliCommand::Start { .. } => Some(ClusterAction::Start),
             CliCommand::Stop => Some(ClusterAction::Stop),
             CliCommand::Restart => Some(ClusterAction::Restart),
             CliCommand::Destroy { all } => Some(ClusterAction::Destroy { all: *all }),
@@ -246,7 +250,7 @@ fn main() -> Result<()> {
         }
     }
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
 
     // The desktop app needs the main thread for its own event loop, so it
     // runs outside `block_on`, with the runtime serving its background work.
@@ -275,6 +279,14 @@ fn main() -> Result<()> {
             // Let in-flight Docker/K8s calls finish their current step, bounded
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
             return result;
+        }
+    }
+
+    // Picking the cluster and confirming its global copy read the terminal,
+    // so they happen before anything runs
+    if let Some(CliCommand::Start { cluster }) = &cli.command {
+        if let Some(path) = cli::prepare_start(cli.config.as_deref(), cluster.as_deref())? {
+            cli.config = Some(path);
         }
     }
 

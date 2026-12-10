@@ -3,14 +3,16 @@
 //! Runs cluster actions and pod operations directly in the terminal,
 //! printing colored output instead of rendering the TUI.
 
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use tokio::sync::mpsc;
 
 use crate::cluster::{ClusterConfig, ClusterManager, IngressManager};
-use crate::config::{ConfigLoader, RefreshConfig};
+use crate::config::global::{self, CopyState, GlobalConfig};
+use crate::config::{expand_home, local_config_file, ConfigLoader, RefreshConfig};
 use crate::k8s::K8sClient;
 use crate::ui::components::{ClusterAction, OutputLine, OutputType};
 
@@ -63,6 +65,257 @@ async fn create_k8s_client(config_path: Option<&str>) -> Result<K8sClient> {
         cluster_config.context.as_deref(),
     )
     .await
+}
+
+/// Settle which config `k3dev start` runs against, before anything starts: the
+/// cluster named on the command line, else the project's config, else one
+/// picked from the global configs. A project's config then gets its global
+/// copy added or, once the user agrees, updated; a start from a copy runs from
+/// the directory it was copied from.
+///
+/// Returns the config file to start, absolute; `None` leaves the lookup to the
+/// loader, as before global copies existed.
+pub fn prepare_start(config_path: Option<&str>, cluster: Option<&str>) -> Result<Option<String>> {
+    let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+
+    let path = match (config_path, cluster) {
+        (Some(_), Some(_)) => bail!("Give either --config or a cluster name, not both"),
+        (Some(path), None) => expand_home(Path::new(path))?,
+        (None, Some(name)) => named_global_config(name)?,
+        (None, None) => match local_config_file() {
+            Some(path) => path,
+            None => match pick_global_config(interactive)? {
+                Some(path) => path,
+                None => return Ok(None),
+            },
+        },
+    };
+    // Absolute, so the path still holds once the start moves to another
+    // directory
+    let path = std::fs::canonicalize(&path)
+        .with_context(|| format!("Config file not found: {}", path.display()))?;
+    let path_str = path.to_string_lossy().into_owned();
+    let config = ConfigLoader::new(Some(&path_str)).load()?;
+    let content = std::fs::read_to_string(&path)
+        .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+
+    if let Some(source) = global::source_of(&content) {
+        run_from(&source);
+    } else if !global::is_global(&path) {
+        sync_global_copy(
+            &path,
+            &config.infrastructure.cluster_name,
+            &content,
+            interactive,
+        );
+    }
+
+    Ok(Some(path_str))
+}
+
+/// The global config defining the cluster `name`
+fn named_global_config(name: &str) -> Result<PathBuf> {
+    let configs = global::all();
+    if let Some(config) = configs.iter().find(|c| c.cluster_name == name) {
+        return Ok(config.path.clone());
+    }
+    if configs.is_empty() {
+        bail!(
+            "No global config for cluster '{}'. Start it once from its project's k3dev.yml to add one.",
+            name
+        );
+    }
+    bail!(
+        "No global config for cluster '{}'. Known clusters: {}",
+        name,
+        cluster_names(&configs)
+    )
+}
+
+/// Pick the config for a start outside a project. With one global config
+/// there is nothing to pick; with none the loader's lookup stands.
+fn pick_global_config(interactive: bool) -> Result<Option<PathBuf>> {
+    let configs = global::all();
+    match configs.as_slice() {
+        [] => return Ok(None),
+        [only] => return Ok(Some(only.path.clone())),
+        _ => {}
+    }
+    if !interactive {
+        bail!(
+            "No k3dev.yml here, and several clusters have a global config: {}. Name one: k3dev start <cluster>",
+            cluster_names(&configs)
+        );
+    }
+
+    let name_width = configs.iter().map(|c| c.cluster_name.len()).max();
+    let domain_width = configs.iter().map(|c| c.domain.len()).max();
+    eprintln!("No k3dev.yml here. Clusters with a global config:");
+    for (i, config) in configs.iter().enumerate() {
+        let origin = match &config.source {
+            Some(source) => format!("from {}", tilde(source)),
+            None => tilde(&config.path),
+        };
+        eprintln!(
+            "  {:>2}) {:name_width$}  {:domain_width$}  \x1b[90m{}\x1b[0m",
+            i + 1,
+            config.cluster_name,
+            config.domain,
+            origin,
+            name_width = name_width.unwrap_or(0),
+            domain_width = domain_width.unwrap_or(0),
+        );
+    }
+
+    loop {
+        let question = format!("Start which cluster? [1-{}]: ", configs.len());
+        let Some(answer) = prompt(&question) else {
+            bail!("No cluster picked");
+        };
+        let picked = answer
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|i| configs.get(i))
+            .or_else(|| configs.iter().find(|c| c.cluster_name == answer));
+        match picked {
+            Some(config) => return Ok(Some(config.path.clone())),
+            None if answer.is_empty() => {}
+            None => eprintln!("Pick a number from the list, or a cluster name."),
+        }
+    }
+}
+
+/// Keep the global copy of a project's config current: add it when the
+/// cluster has none, and replace one that differs once the user agrees.
+/// Never fails the start: the copy is a convenience for later starts.
+fn sync_global_copy(path: &Path, cluster_name: &str, content: &str, interactive: bool) {
+    let Some(dir) = global::store_dir() else {
+        return;
+    };
+    let Some(copy) = global::copy_path(&dir, cluster_name) else {
+        print_output_line(&OutputLine::warning(format!(
+            "Cluster name '{}' cannot name a file, so this config gets no global copy",
+            cluster_name
+        )));
+        return;
+    };
+
+    let (other_source, changes) = match global::compare(&copy, path, content) {
+        CopyState::Current => return,
+        CopyState::Missing => {
+            save_global_copy(
+                &copy,
+                path,
+                content,
+                &format!(
+                    "Saved a global copy of this config: `k3dev start {}` now starts it from any directory",
+                    cluster_name
+                ),
+            );
+            return;
+        }
+        CopyState::Differs {
+            other_source,
+            changes,
+        } => (other_source, changes),
+    };
+
+    let mut difference = match &other_source {
+        Some(source) => format!(
+            "The global config for '{}' was copied from {}",
+            cluster_name,
+            tilde(source)
+        ),
+        None => format!(
+            "The global config for '{}' differs from this one",
+            cluster_name
+        ),
+    };
+    match changes {
+        Some(sections) if sections.is_empty() => {
+            difference.push_str(" (only comments or formatting differ)")
+        }
+        Some(sections) => difference.push_str(&format!(" (changed: {})", sections.join(", "))),
+        None if other_source.is_none() => {
+            difference.push_str(" (same content, but not copied by k3dev)")
+        }
+        None => difference.push_str(" (same content)"),
+    }
+
+    if !interactive {
+        print_output_line(&OutputLine::warning(format!(
+            "{}. Not updated: there is no terminal to confirm it on.",
+            difference
+        )));
+        return;
+    }
+
+    eprintln!("{}.", difference);
+    let question = format!("Update {} with this config? [Y/n]: ", tilde(&copy));
+    let agreed = prompt(&question)
+        .is_some_and(|answer| matches!(answer.to_lowercase().as_str(), "" | "y" | "yes"));
+    if agreed {
+        save_global_copy(&copy, path, content, "Updated the global config");
+    } else {
+        print_output_line(&OutputLine::info("Kept the global config as it was"));
+    }
+}
+
+fn save_global_copy(copy: &Path, source: &Path, content: &str, done: &str) {
+    match global::save(copy, source, content) {
+        Ok(()) => print_output_line(&OutputLine::info(format!("{} ({})", done, tilde(copy)))),
+        Err(e) => print_output_line(&OutputLine::warning(format!(
+            "Failed to save the global config: {:#}",
+            e
+        ))),
+    }
+}
+
+/// Move to the directory of the file a global copy came from, where its hooks
+/// and host commands resolve relative paths, as in a start from the project
+fn run_from(source: &Path) {
+    let Some(dir) = source.parent() else {
+        return;
+    };
+    match std::env::set_current_dir(dir) {
+        Ok(()) => print_output_line(&OutputLine::info(format!(
+            "Running from {}, where this config was copied from",
+            tilde(dir)
+        ))),
+        Err(e) => print_output_line(&OutputLine::warning(format!(
+            "Cannot run from {} ({}), where this config was copied from; hooks run from the current directory",
+            tilde(dir),
+            e
+        ))),
+    }
+}
+
+/// Ask on the terminal; `None` once stdin is closed
+fn prompt(question: &str) -> Option<String> {
+    eprint!("{}", question);
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    match std::io::stdin().read_line(&mut answer) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(answer.trim().to_string()),
+    }
+}
+
+fn cluster_names(configs: &[GlobalConfig]) -> String {
+    configs
+        .iter()
+        .map(|c| c.cluster_name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A path with the home directory shortened to `~`
+fn tilde(path: &Path) -> String {
+    dirs::home_dir()
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map(|rest| format!("~/{}", rest.display()))
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// Run a cluster action headlessly, printing output to stdout.
