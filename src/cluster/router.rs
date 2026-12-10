@@ -172,6 +172,7 @@ impl RouterManager {
             security_opt: Vec::new(),
             labels,
             auto_remove: false,
+            cgroup_parent: None,
         };
 
         if let Err(e) = docker.run_container(&run_config).await {

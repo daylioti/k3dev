@@ -7,6 +7,8 @@ use gpui::{
     SharedString, Stateful, Window,
 };
 
+use crate::cluster::ContainerStats;
+use crate::config::ResourceLimits;
 use crate::desktop::app::{Confirm, PodKey, Workspace};
 use crate::desktop::backend::{DetailKind, PodHealth};
 
@@ -29,6 +31,71 @@ fn health_color(health: PodHealth) -> Rgba {
 
 fn cell(width: f32) -> Div {
     div().flex_none().w(px(width)).truncate()
+}
+
+/// Bytes per MB, as the stats report memory
+const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
+
+/// Width of the CPU and memory columns: wider to fit the share of the
+/// cluster's limit, when it has one
+fn usage_widths(limits: &ResourceLimits) -> (f32, f32) {
+    (
+        if limits.cpu_millicores.is_some() {
+            104.
+        } else {
+            64.
+        },
+        if limits.memory_bytes.is_some() {
+            124.
+        } else {
+            72.
+        },
+    )
+}
+
+/// Millicores as "250m", or "1.25 cores" from one core up
+fn cpu_amount(millicores: f64) -> String {
+    if millicores >= 1000.0 {
+        format!("{:.2} cores", millicores / 1000.0)
+    } else {
+        format!("{:.0}m", millicores)
+    }
+}
+
+/// A pod's CPU: its share of the cluster's limit when there is one
+/// ("250m · 6%"), else percent of one core
+fn cpu_usage(stats: &ContainerStats, limit_millicores: Option<u64>) -> String {
+    match limit_millicores {
+        Some(limit) => {
+            let used = stats.cpu_percent * 10.0;
+            format!("{:.0}m · {:.0}%", used, used / limit as f64 * 100.0)
+        }
+        None => format!("{:.1}%", stats.cpu_percent),
+    }
+}
+
+/// A pod's memory: its share of the cluster's limit when there is one
+/// ("512 Mi · 6%"), else the amount alone
+fn memory_usage(stats: &ContainerStats, limit_bytes: Option<u64>) -> String {
+    match limit_bytes {
+        Some(limit) => format!(
+            "{:.0} Mi · {:.0}%",
+            stats.memory_used_mb,
+            stats.memory_used_mb * BYTES_PER_MB / limit as f64 * 100.0
+        ),
+        None => format!("{:.0} Mi", stats.memory_used_mb),
+    }
+}
+
+/// Green, yellow from half the limit, red from four fifths
+fn share_color(percent: f64) -> Rgba {
+    if percent >= 80.0 {
+        theme::red()
+    } else if percent >= 50.0 {
+        theme::yellow()
+    } else {
+        theme::green()
+    }
 }
 
 fn age(created: Option<i64>) -> String {
@@ -78,7 +145,7 @@ impl Workspace {
             .size_full()
             .min_h_0()
             .child(self.render_pods_toolbar(window, cx))
-            .child(pods_header())
+            .child(pods_header(&self.cluster.limits))
             .child(self.render_pod_table(cx))
             .when(self.selected.is_some(), |col| {
                 col.child(self.render_detail(window, cx, detail_height))
@@ -154,6 +221,7 @@ impl Workspace {
                         format!("{} of {} pods", shown, total)
                     }),
             )
+            .children(self.cluster_usage())
             .when_some(
                 self.pods_error.clone().filter(|_| self.pods_loaded),
                 |row, err| {
@@ -172,6 +240,46 @@ impl Workspace {
                 button("pods-refresh", "Refresh", ButtonKind::Secondary, true)
                     .on_click(cx.listener(|this, _, _, cx| this.refresh_all(cx))),
             )
+    }
+
+    /// What all pods together use of the cluster's limits, one entry per
+    /// limit set, e.g. "CPU 1.25 cores of 4 CPUs · 31%"
+    fn cluster_usage(&self) -> Vec<Div> {
+        let limits = self.cluster.limits;
+        let mut usage = Vec::new();
+        if let (Some(limit), Some(text)) = (limits.cpu_millicores, limits.cpu_text()) {
+            let used: f64 = self.stats.values().map(|s| s.cpu_percent * 10.0).sum();
+            let percent = used / limit as f64 * 100.0;
+            usage.push((
+                format!("CPU {} of {} · {:.0}%", cpu_amount(used), text, percent),
+                percent,
+            ));
+        }
+        if let (Some(limit), Some(text)) = (limits.memory_bytes, limits.memory_text()) {
+            let used: f64 = self.stats.values().map(|s| s.memory_used_mb).sum();
+            let percent = used * BYTES_PER_MB / limit as f64 * 100.0;
+            let amount = if used >= 1024.0 {
+                format!("{:.1} GiB", used / 1024.0)
+            } else {
+                format!("{:.0} MiB", used)
+            };
+            usage.push((
+                format!("Memory {} of {} · {:.0}%", amount, text, percent),
+                percent,
+            ));
+        }
+        usage
+            .into_iter()
+            .map(|(text, percent)| {
+                // Gives way to the Refresh button when the window is narrow
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(share_color(percent))
+                    .child(text)
+            })
+            .collect()
     }
 
     fn render_pod_table(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -215,13 +323,15 @@ impl Workspace {
                 let selected = self.selected.as_ref() == Some(&key);
                 let stats = self.stats.get(&(pod.namespace.clone(), pod.name.clone()));
                 let health = pod.health();
+                let limits = self.cluster.limits;
                 let (cpu, mem) = match stats {
                     Some(s) => (
-                        format!("{:.1}%", s.cpu_percent),
-                        format!("{:.0} Mi", s.memory_used_mb),
+                        cpu_usage(s, limits.cpu_millicores),
+                        memory_usage(s, limits.memory_bytes),
                     ),
                     None => ("—".into(), "—".into()),
                 };
+                let (cpu_width, mem_width) = usage_widths(&limits);
 
                 Some(
                     div()
@@ -256,8 +366,8 @@ impl Workspace {
                                 .child(pod.status.clone()),
                         )
                         .child(cell(64.).child(pod.restarts.to_string()))
-                        .child(cell(64.).text_color(theme::text_muted()).child(cpu))
-                        .child(cell(72.).text_color(theme::text_muted()).child(mem))
+                        .child(cell(cpu_width).text_color(theme::text_muted()).child(cpu))
+                        .child(cell(mem_width).text_color(theme::text_muted()).child(mem))
                         .child(
                             cell(48.)
                                 .text_color(theme::text_muted())
@@ -513,7 +623,8 @@ impl Workspace {
     }
 }
 
-fn pods_header() -> impl IntoElement {
+fn pods_header(limits: &ResourceLimits) -> impl IntoElement {
+    let (cpu_width, mem_width) = usage_widths(limits);
     div()
         .flex()
         .flex_none()
@@ -533,7 +644,7 @@ fn pods_header() -> impl IntoElement {
         .child(cell(50.).child("READY"))
         .child(cell(140.).child("STATUS"))
         .child(cell(64.).child("RESTARTS"))
-        .child(cell(64.).child("CPU"))
-        .child(cell(72.).child("MEMORY"))
+        .child(cell(cpu_width).child("CPU"))
+        .child(cell(mem_width).child("MEMORY"))
         .child(cell(48.).child("AGE"))
 }

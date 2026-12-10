@@ -72,6 +72,7 @@ pub fn build_capture_config(
         security_opt: Vec::new(),
         labels,
         auto_remove: true,
+        cgroup_parent: None,
     }
 }
 

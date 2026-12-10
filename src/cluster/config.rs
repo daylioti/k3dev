@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::docker::{DockerManager, PortMapping};
-use crate::config::{HooksConfig, InfrastructureConfig, SpeedupConfig};
+use crate::config::{HooksConfig, InfrastructureConfig, ResourceLimits, SpeedupConfig};
 
 /// In-cluster Traefik NodePort for HTTP. Distinct from `http_port`, which is
 /// only the host-side port; the router (or a direct publish) maps one to the other.
@@ -61,6 +61,9 @@ pub struct ClusterConfig {
 
     // Speedup optimizations
     pub speedup: SpeedupConfig,
+
+    /// Hard CPU and memory limits for everything the cluster runs
+    pub limits: ResourceLimits,
 
     // Hooks
     pub hooks: HooksConfig,
@@ -126,6 +129,7 @@ impl From<InfrastructureConfig> for ClusterConfig {
             use_router: infra.router.enabled,
             router_image: infra.router.image,
             speedup: infra.speedup,
+            limits: infra.limits,
             hooks: HooksConfig::default(),
         }
     }
@@ -161,6 +165,8 @@ impl Default for ClusterConfig {
             router_image: infra.router.image,
 
             speedup: SpeedupConfig::default(),
+
+            limits: ResourceLimits::default(),
 
             hooks: HooksConfig::default(),
         }

@@ -97,7 +97,8 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     Some(Duration::from_millis((secs * 1000.0) as u64))
 }
 
-/// Parse a size string like "100K", "10M", "1G", "500" (bytes).
+/// Parse a size string like "100K", "10M", "1G", "8Gi", "500" (bytes). Every
+/// unit is binary, as in Docker: "1G" and "1Gi" are both 1024³ bytes.
 pub fn parse_bytes(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
@@ -110,9 +111,10 @@ pub fn parse_bytes(s: &str) -> Option<u64> {
     let n: f64 = num_str.parse().ok()?;
     let mult: f64 = match unit.trim().to_uppercase().as_str() {
         "" | "B" => 1.0,
-        "K" | "KB" | "KIB" => 1024.0,
-        "M" | "MB" | "MIB" => 1024.0 * 1024.0,
-        "G" | "GB" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "K" | "KB" | "KI" | "KIB" => 1024.0,
+        "M" | "MB" | "MI" | "MIB" => 1024.0 * 1024.0,
+        "G" | "GB" | "GI" | "GIB" => 1024.0 * 1024.0 * 1024.0,
+        "T" | "TB" | "TI" | "TIB" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
         _ => return None,
     };
     let total = n * mult;
@@ -176,6 +178,9 @@ mod tests {
         assert_eq!(parse_bytes("1K"), Some(1024));
         assert_eq!(parse_bytes("2M"), Some(2 * 1024 * 1024));
         assert_eq!(parse_bytes("1G"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_bytes("8Gi"), Some(8 * 1024 * 1024 * 1024));
+        assert_eq!(parse_bytes("512Mi"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_bytes("1T"), Some(1024 * 1024 * 1024 * 1024));
         assert!(parse_bytes("xyz").is_none());
     }
 }

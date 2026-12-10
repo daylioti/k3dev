@@ -448,7 +448,18 @@ impl Workspace {
                     .child(info_row("Domain", self.cluster.domain.clone()))
                     .child(info_row("API port", self.cluster.api_port.to_string()))
                     .child(info_row("k3s", self.cluster.k3s_version.clone()))
-                    .child(info_row("Container", self.cluster.container_name.clone())),
+                    .child(info_row("Container", self.cluster.container_name.clone()))
+                    .map(|section| {
+                        let limits = self.cluster.limits;
+                        match (limits.cpu_text(), limits.memory_text()) {
+                            (None, None) => section.child(info_row("Limits", "none".to_string())),
+                            (cpu, memory) => section
+                                .when_some(cpu, |s, cpu| s.child(info_row("CPU limit", cpu)))
+                                .when_some(memory, |s, memory| {
+                                    s.child(info_row("Memory limit", memory))
+                                }),
+                        }
+                    }),
             )
             .child(
                 div()

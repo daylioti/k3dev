@@ -11,6 +11,7 @@
 //! - `snapshots.rs` - Snapshot-based startup optimization
 //! - `status.rs` - ClusterStatus enum
 
+mod limits;
 mod setup;
 mod snapshots;
 mod status;
@@ -307,6 +308,8 @@ impl K3sManager {
                     ))
                     .await;
             }
+            self.update_running_limits(&output_tx).await?;
+            self.report_limits(&output_tx).await;
             return Ok(StartOutcome::AlreadyRunning);
         }
 
@@ -375,6 +378,8 @@ impl K3sManager {
                         .await;
                 }
             }
+            // kubelet reads its config once, when it starts
+            self.check_limits(self.write_kubelet_limits().await)?;
             // A previous start that failed on a port conflict leaves the
             // container without its network endpoint
             self.docker
@@ -383,6 +388,8 @@ impl K3sManager {
             self.docker
                 .start_container(&self.config.container_name)
                 .await?;
+            self.check_limits(self.write_cgroup_limits().await)?;
+            self.report_limits(&output_tx).await;
 
             // Verify the proxy, and install it if the upload above did not
             // land: the entrypoint waits for it, so the API would time out
@@ -650,12 +657,21 @@ impl K3sManager {
             security_opt: vec!["apparmor=unconfined".to_string()],
             labels: Self::cluster_labels(&self.config),
             auto_remove: false,
+            // k3s itself shares the cluster's cgroup with its pods, so the
+            // cluster's resource limits cover it too
+            cgroup_parent: Some(self.config.cgroup_root()),
         };
 
         self.docker
             .run_container(&run_config)
             .await
             .map_err(|e| name_port_settings(e, |port| self.config.port_settings(port)))?;
+
+        if let Err(e) = self.apply_new_container_limits().await {
+            self.discard_container().await;
+            return Err(e);
+        }
+        self.report_limits(output_tx).await;
 
         // The container's entrypoint blocks until this lands, so it has to be
         // uploaded before anything waits on the API.
@@ -1226,6 +1242,14 @@ impl K3sManager {
         let status = self.get_status().await;
         let _ = output_tx
             .send(OutputLine::info(format!("Status: {:?}", status)))
+            .await;
+        let limits = self
+            .config
+            .limits
+            .describe()
+            .unwrap_or_else(|| "none".to_string());
+        let _ = output_tx
+            .send(OutputLine::info(format!("Limits: {}", limits)))
             .await;
 
         if status != ClusterStatus::Running {

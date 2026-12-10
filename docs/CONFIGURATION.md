@@ -53,6 +53,10 @@ infrastructure:
     use_snapshot: true         # first start ~30-60s (creates snapshot); later ~5-10s
     snapshot_auto_cleanup: true  # delete old snapshots when config changes
 
+  limits:                      # hard caps for the whole cluster; omit = no limit
+    cpu: 4                     # cores (4, 2.5) or millicores ("1500m")
+    memory: "8Gi"              # "8Gi" / "8G" / "512Mi" or bytes; units are binary
+
 # ---- UI --------------------------------------------------------------------
 ui:
   menu_width: "auto"           # "auto" | percentage e.g. "30%" | fixed int e.g. 40
@@ -211,6 +215,45 @@ shallow snapshot taken right after a fresh cluster comes up, and after the deep
 snapshot taken once Traefik and the `on_services_deployed` hooks have finished.
 Starting from an existing snapshot does not fire it. A failing hook here is
 reported but never fails cluster startup, since the cluster is already running.
+
+## Resource limits (`limits`)
+
+`infrastructure.limits` caps how much CPU and memory the whole cluster can use:
+k3s itself and every pod together. Either limit can be set alone. Leave one
+out and that resource has no limit.
+
+```yaml
+infrastructure:
+  limits:
+    cpu: 4          # or 2.5, or "1500m"
+    memory: "8Gi"   # or "8G", "512Mi", or bytes
+```
+
+- **Strict.** The limits are written on the cluster's cgroup
+  (`/sys/fs/cgroup/kubepods-<cluster_name>`). Every pod's cgroup is under it,
+  and the cluster container is created inside it too. CPU over the limit is
+  throttled. Memory over the limit is reclaimed, then the kernel's OOM killer
+  ends a process inside the cluster, a pod before k3s (kubelet protects its
+  own process). A memory limit also rules out swap.
+- **The scheduler knows.** kubelet is told the same numbers, so the node's
+  allocatable CPU and memory equal the limits (`kubectl describe node`). Pods
+  whose requests don't fit stay `Pending` instead of overfilling the cluster.
+- **Applied on every start.** Edit the limits and run `k3dev start`, or
+  `k3dev restart` if the cluster is running. A running cluster gets new limits
+  at once, and the node's allocatable follows on the next restart. Removing a
+  limit lifts it on the next start. Limits don't affect snapshots.
+- **Shown.** The TUI's Pods panel title and the desktop app's pod toolbar show
+  how much of each limit the pods use, and every pod's CPU and memory become a
+  share of the cluster's limit. Without a limit, usage is shown as before,
+  against the pod's own limit. The desktop sidebar and `k3dev info` list the
+  limits.
+
+Needs cgroup v2. With memory below about 1 GiB, k3s and the system pods
+(Cilium, CoreDNS, Traefik) may not come up, and start warns about it.
+
+A cluster container created before limits existed runs k3s outside the
+cluster's cgroup. Its pods are still limited, and start warns that k3s isn't.
+`k3dev destroy`, then `k3dev start`, recreates the container inside it.
 
 ## K3s image (`k3s_image_repo`)
 

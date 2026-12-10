@@ -108,9 +108,11 @@ impl K3sManager {
             "mkdir -p /snapshot-data && \
              rm -rf /snapshot-data/rancher /snapshot-data/pv && \
              cp -a {} /snapshot-data/rancher && \
-             cp -a {} /snapshot-data/pv",
+             cp -a {} /snapshot-data/pv && \
+             rm -f /snapshot-data/rancher/{}",
             Self::RANCHER_DATA_PATH,
-            self.config.local_pv_storage_path(&docker_root)
+            self.config.local_pv_storage_path(&docker_root),
+            Self::KUBELET_LIMITS_DROPIN,
         );
 
         match self
@@ -205,9 +207,11 @@ impl K3sManager {
             "mkdir -p /snapshot-data && \
              rm -rf /snapshot-data/rancher /snapshot-data/pv && \
              cp -a {} /snapshot-data/rancher && \
-             cp -a {} /snapshot-data/pv",
+             cp -a {} /snapshot-data/pv && \
+             rm -f /snapshot-data/rancher/{}",
             Self::RANCHER_DATA_PATH,
-            config.local_pv_storage_path(&docker_root)
+            config.local_pv_storage_path(&docker_root),
+            Self::KUBELET_LIMITS_DROPIN,
         );
 
         docker
@@ -360,6 +364,9 @@ impl K3sManager {
             security_opt: vec!["apparmor=unconfined".to_string()],
             labels: Self::cluster_labels(&self.config),
             auto_remove: false,
+            // k3s itself shares the cluster's cgroup with its pods, so the
+            // cluster's resource limits cover it too
+            cgroup_parent: Some(self.config.cgroup_root()),
         };
 
         // Ensure prerequisites exist (volumes, network)
@@ -382,6 +389,12 @@ impl K3sManager {
             .run_container(&run_config)
             .await
             .map_err(|e| name_port_settings(e, |port| self.config.port_settings(port)))?;
+
+        if let Err(e) = self.apply_new_container_limits().await {
+            self.discard_container().await;
+            return Err(e);
+        }
+        self.report_limits(output_tx).await;
 
         // The entrypoint blocks until this lands (see create_cluster)
         if use_proxy {
