@@ -272,4 +272,23 @@ mod tests {
             ValidationWarning::SuspiciousPort { port: 8080, .. }
         ));
     }
+
+    /// The cluster's commands use it, which the config file can't see
+    #[test]
+    fn a_shared_placeholder_is_not_unused() {
+        let mut config = Config::default();
+        config
+            .placeholders
+            .insert("ns".to_string(), "shop-dev".to_string());
+        config.cluster_commands.share_placeholders = vec!["ns".to_string()];
+
+        let warnings = ConfigValidator::new(&config).validate().warnings;
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| matches!(w, ValidationWarning::UnusedPlaceholder { .. })),
+            "{:?}",
+            warnings
+        );
+    }
 }

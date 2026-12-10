@@ -484,6 +484,12 @@ pub struct ClusterCommandsConfig {
     /// than this machine is to get into.
     #[serde(default)]
     pub allow_host: bool,
+
+    /// Placeholders from the config file whose values the ConfigMaps' commands
+    /// may use. None by default: whoever writes a ConfigMap must not be able
+    /// to pull a token or path from the config file into a command they chose.
+    #[serde(default)]
+    pub share_placeholders: Vec<String>,
 }
 
 impl Default for ClusterCommandsConfig {
@@ -493,6 +499,7 @@ impl Default for ClusterCommandsConfig {
             selector: default_cluster_commands_selector(),
             namespace: String::new(),
             allow_host: false,
+            share_placeholders: Vec::new(),
         }
     }
 }

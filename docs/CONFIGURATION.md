@@ -145,6 +145,7 @@ cluster_commands:
   selector: "k3dev/commands=true"   # label selector the ConfigMaps must match
   namespace: ""                     # empty = every namespace
   allow_host: false                 # accept host/docker targets from ConfigMaps
+  share_placeholders: []            # config placeholders ConfigMap commands may use
 
 # ---- Info blocks (sidebar widgets) -----------------------------------------
 # Each block runs its `exec` on its own interval and shows the output.
@@ -315,11 +316,15 @@ data:
   ConfigMaps' in namespace/name order (keys in name order within one). So your
   own `k3dev.yml` can override a command the cluster publishes. New groups and
   commands are added after the existing ones.
-- **Placeholders.** A document's `placeholders:` apply to its own commands. A
-  placeholder the config file also defines takes the config file's value, so a
-  ConfigMap can ship defaults that each developer overrides locally (e.g. the
-  `@ns` an app was installed into). Placeholders that neither defines are left
-  as `@name` input prompts, as in the config file.
+- **Placeholders.** A document's `placeholders:` apply to its own commands.
+  The config file's placeholders reach them only for the names listed in
+  `cluster_commands.share_placeholders` (none by default), and a listed name
+  takes the config file's value over the document's. That way a ConfigMap can
+  ship defaults that each developer overrides locally (e.g. the `@ns` an app
+  was installed into, with `share_placeholders: [ns]`), but it can't pull a
+  token or path from your config file into a command just by naming it. An
+  `@name` that gets no value either way is left as an input prompt, as in the
+  config file.
 - **Namespace.** A `kubernetes` target or a `type: pod` visibility check without
   a `namespace` defaults to the ConfigMap's own namespace, so commands shipped
   with an app find it wherever the app is installed.
@@ -334,7 +339,8 @@ data:
   privileged one reaches the host). Commands must use a `kubernetes` target
   unless the config file sets `allow_host: true`; `host` and `docker` targets
   run on your machine. A document breaking either rule is refused whole and
-  reported like any other error. ConfigMap commands still run with your
+  reported like any other error. Of the config file's placeholders they only
+  see those in `share_placeholders`. ConfigMap commands still run with your
   kubeconfig's rights when you pick them, so narrow the selector or
   `namespace` to sources you trust, or set `enabled: false` to read commands
   from the config file only.
