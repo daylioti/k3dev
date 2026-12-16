@@ -161,6 +161,18 @@ jobs:
             echo "OK: $(file "$asset")"
           done
 
+      # The macOS builds embed the same Linux helpers (they run inside the k3s
+      # container) but have no Docker or musl toolchain to build them with.
+      - name: Upload Linux helpers for the macOS builds
+        if: endsWith(matrix.target, '-musl')
+        uses: actions/upload-artifact@v7
+        with:
+          name: helpers-${{ matrix.target }}
+          path: |
+            assets/*-${{ startsWith(matrix.target, 'aarch64') && 'aarch64' || 'x86_64' }}
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Install desktop app build dependencies
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
@@ -206,6 +218,7 @@ jobs:
 
   build-macos:
     name: Build ${{ matrix.target }}
+    needs: build-linux
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -248,6 +261,29 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-${{ matrix.target }}-
 
+      - name: Download Linux helpers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: helpers-*
+          path: assets
+          merge-multiple: true
+
+      - name: Verify embedded assets
+        run: |
+          for arch in x86_64 aarch64; do
+            for bin in socat k3dev-agent k3dev-criproxy; do
+              asset="assets/${bin}-${arch}"
+              if ! file "$asset" | grep -q ELF; then
+                echo "::error::${asset} is not a valid ELF binary — build would ship a broken placeholder"
+                file "$asset"
+                exit 1
+              fi
+              echo "OK: $(file "$asset")"
+            done
+          done
+          # Newer than their sources, so build.rs leaves them alone
+          touch assets/*
+
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
@@ -275,6 +311,7 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
+          pattern: k3dev-*
           path: artifacts
 
       - name: Prepare release assets
