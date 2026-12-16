@@ -166,6 +166,15 @@ impl CommandPalette {
                 ),
             },
             PaletteCommand {
+                id: PaletteCommandId::AppRecordings,
+                name: "Recordings".to_string(),
+                shortcut: Some("R".to_string()),
+                category: CommandCategory::Application,
+                description: Some(
+                    "Record resource usage over a window; compare before and after".to_string(),
+                ),
+            },
+            PaletteCommand {
                 id: PaletteCommandId::AppHelp,
                 name: "Show Help".to_string(),
                 shortcut: Some("?".to_string()),

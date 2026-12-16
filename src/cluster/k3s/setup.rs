@@ -15,6 +15,7 @@ use tokio::time::sleep;
 use super::K3sManager;
 use kube::config::Kubeconfig;
 
+use crate::cluster::docker::DockerManager;
 use crate::cluster::kube_ops::KubeOps;
 use crate::cluster::platform::PlatformInfo;
 use crate::ui::components::OutputLine;
@@ -129,38 +130,7 @@ impl K3sManager {
 
     /// Install k3dev-agent in the k3s container using embedded static binary.
     pub(super) async fn install_agent(&self) -> Result<()> {
-        #[cfg(target_arch = "x86_64")]
-        const AGENT_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-agent-x86_64");
-
-        #[cfg(target_arch = "aarch64")]
-        const AGENT_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-agent-aarch64");
-
-        // The prebuilt k3s image bakes in an agent, which may predate the CLI
-        // contract this build expects (it now takes a per-cluster cgroup root).
-        // Reinstall unless the version string matches exactly.
-        let expected = format!("k3dev-agent {}", Self::AGENT_VERSION);
-        if let Ok(out) = self
-            .docker
-            .exec_in_container(
-                &self.config.container_name,
-                &["/usr/local/bin/k3dev-agent", "--version"],
-            )
-            .await
-        {
-            if out.trim() == expected {
-                return Ok(());
-            }
-        }
-
-        self.install_binary_via_docker_cp(
-            AGENT_BINARY,
-            "k3dev-agent",
-            "/usr/local/bin/k3dev-agent",
-        )
-        .await
-        .context("Failed to install k3dev-agent")?;
-
-        Ok(())
+        ensure_agent(&self.docker, &self.config.container_name).await
     }
 
     /// Install k3dev-criproxy in the k3s container using embedded static binary.
@@ -459,4 +429,39 @@ impl K3sManager {
 
         Ok(())
     }
+}
+
+/// Install the embedded k3dev-agent in `container` unless the one there
+/// already speaks this build's protocol. The prebuilt k3s image bakes in an
+/// agent, and a running cluster keeps the one an older k3dev installed, so
+/// either may predate the CLI contract this build expects.
+pub(crate) async fn ensure_agent(docker: &DockerManager, container: &str) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    const AGENT_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-agent-x86_64");
+
+    #[cfg(target_arch = "aarch64")]
+    const AGENT_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-agent-aarch64");
+
+    let expected = format!("k3dev-agent {}", K3sManager::AGENT_VERSION);
+    if let Ok(out) = docker
+        .exec_in_container(container, &["/usr/local/bin/k3dev-agent", "--version"])
+        .await
+    {
+        if out.trim() == expected {
+            return Ok(());
+        }
+    }
+
+    let _ = docker
+        .exec_in_container(container, &["mkdir", "-p", "/usr/local/bin"])
+        .await;
+    tracing::info!(
+        name = "k3dev-agent",
+        dest = "/usr/local/bin",
+        "uploading binary to container"
+    );
+    docker
+        .copy_to_container(container, "k3dev-agent", AGENT_BINARY, "/usr/local/bin")
+        .await
+        .context("Failed to install k3dev-agent")
 }

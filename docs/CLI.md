@@ -73,6 +73,51 @@ as the one-command automatic trigger.
 
 Defaults: `--namespace default`, `--tail 100`, `--cmd /bin/sh`.
 
+## Recordings
+
+Measure the cluster's resource usage over a window, then compare two windows
+(before and after a change, under the same load). See
+[features/recordings.md](features/recordings.md) for what is measured and how.
+
+| Command | Description |
+|---------|-------------|
+| `k3dev record start [opts]` | Start a recording in the background. Prints its id once the first sample is in. |
+| `k3dev record stop [REC]` | Stop it (the running one when only one runs) and print the report. |
+| `k3dev record run [opts] -- CMD...` | Record exactly while `CMD` runs; exit with its exit code. |
+| `k3dev record status [REC]` | The report so far of a running recording. |
+| `k3dev record list [--all]` | Recordings of this cluster (`--all`: of every cluster). |
+| `k3dev record show REC` | A recording's report. |
+| `k3dev record compare BASE OTHER` | Two reports side by side, with the change in percent. |
+| `k3dev record delete REC...` | Delete recordings. |
+
+`REC` is an id, or a name, meaning the latest recording with that name that
+started. Every `record` command takes `--json`; with `record run` the JSON
+report is the last line of output, after the command's own.
+
+Options of `start` and `run`:
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `--name NAME` | none | Label, e.g. `before`, `after`, `cache-on` |
+| `--duration DUR` | none | Stop on its own after `30s`, `5m`, `1h` |
+| `--interval DUR` | `1s` | Sampling interval for percentiles and charts (100ms to 60s); totals don't depend on it |
+| `--label KEY=VALUE` | none | Free-form metadata, repeatable (commit, branch, load profile) |
+| `--collect LIST` | `resources` | What to collect, comma-separated |
+
+```bash
+k3dev record start --name before --label commit=$(git rev-parse --short HEAD)
+hey -z 60s -c 50 http://api.myapp.dev/
+k3dev record stop
+
+# after the change, time the window to the load exactly
+k3dev record run --name after -- hey -z 60s -c 50 http://api.myapp.dev/
+
+k3dev record compare before after
+```
+
+Recordings live in `~/.k3dev/recordings/<cluster>/<id>/` and keep running when
+the terminal, TUI or desktop app that started them closes.
+
 ## Docker Passthrough
 
 | Command | Description |
@@ -112,6 +157,9 @@ k3dev exec drupal-0 -n web --cmd /bin/bash
 
 # Run a preflight check in CI, fail the job if anything is wrong
 k3dev preflight || exit 1
+
+# Measure a load test and compare it with the last run named "before"
+k3dev record run --name after -- ./load-test.sh && k3dev record compare before after
 ```
 
 ## Exit Codes

@@ -63,6 +63,7 @@ impl App {
             PaletteCommandId::AppUpdateHosts => self.trigger_manual_hosts_update(),
             PaletteCommandId::AppSwitchCluster => self.open_cluster_switcher(),
             PaletteCommandId::AppServiceMap => self.open_service_map(),
+            PaletteCommandId::AppRecordings => self.open_recordings(),
             PaletteCommandId::AppHelp => self.mode = AppMode::Help,
             PaletteCommandId::AppQuit => self.should_quit = true,
             PaletteCommandId::NavFocusMenu => self.focus = FocusArea::Content,
@@ -625,6 +626,131 @@ impl App {
         }
         if self.mode == AppMode::ServiceMap {
             self.mode = AppMode::Normal;
+        }
+    }
+
+    /// Open the recordings overlay
+    pub(super) fn open_recordings(&mut self) {
+        self.mode = AppMode::Recordings;
+        self.spawn_recordings_refresh();
+    }
+
+    /// Re-read the cluster's recordings (their meta files only)
+    pub(super) fn spawn_recordings_refresh(&self) {
+        let tx = self.message_tx.clone();
+        let cluster = self.cluster_config.cluster_name.clone();
+        tokio::spawn(async move {
+            let list =
+                tokio::task::spawn_blocking(move || crate::recording::store::list(Some(&cluster)))
+                    .await;
+            if let Ok(list) = list {
+                let _ = tx.send(AppMessage::RecordingsLoaded(list)).await;
+            }
+        });
+    }
+
+    /// Read a recording's report: report.json, or rebuilt from its samples
+    pub(super) fn load_recording_report(&self, id: String) {
+        let tx = self.message_tx.clone();
+        let cluster = self.cluster_config.cluster_name.clone();
+        tokio::spawn(async move {
+            let lookup = id.clone();
+            let report = tokio::task::spawn_blocking(move || {
+                crate::recording::store::resolve(&cluster, &lookup)?.report()
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r)
+            .map(Box::new)
+            .map_err(|e| format!("{:#}", e));
+            let _ = tx.send(AppMessage::RecordingReport(id, report)).await;
+        });
+    }
+
+    pub(super) fn apply_recordings_action(
+        &mut self,
+        action: crate::ui::components::RecordingsAction,
+    ) {
+        use crate::recording::store;
+        use crate::ui::components::RecordingsAction;
+
+        let tx = self.message_tx.clone();
+        let cluster = self.cluster_config.cluster_name.clone();
+        match action {
+            RecordingsAction::None => {}
+            RecordingsAction::Close => self.mode = AppMode::Normal,
+            RecordingsAction::Select(id) => self.load_recording_report(id),
+            RecordingsAction::Start(name) => {
+                self.recordings.set_busy(true);
+                let config = Arc::clone(&self.cluster_config);
+                tokio::spawn(async move {
+                    let opts = crate::recording::StartOptions {
+                        name,
+                        ..Default::default()
+                    };
+                    let result = match crate::recording::start(&config, opts).await {
+                        Ok(rec) => {
+                            let _ = tx
+                                .send(AppMessage::RecordingStarted(rec.meta.id.clone()))
+                                .await;
+                            Ok(format!("Recording {}", rec.label()))
+                        }
+                        Err(e) => Err(format!("{:#}", e)),
+                    };
+                    let _ = tx.send(AppMessage::RecordingDone(result)).await;
+                });
+            }
+            RecordingsAction::Stop(id) => {
+                self.recordings.set_busy(true);
+                tokio::spawn(async move {
+                    let result = async {
+                        let lookup = id.clone();
+                        let rec =
+                            tokio::task::spawn_blocking(move || store::resolve(&cluster, &lookup))
+                                .await??;
+                        crate::recording::stop(&rec).await
+                    }
+                    .await;
+                    let message = match result {
+                        Ok(report) => {
+                            let message = format!("Stopped {}", report.label());
+                            let _ = tx
+                                .send(AppMessage::RecordingReport(id, Ok(Box::new(report))))
+                                .await;
+                            Ok(message)
+                        }
+                        Err(e) => Err(format!("{:#}", e)),
+                    };
+                    let _ = tx.send(AppMessage::RecordingDone(message)).await;
+                });
+            }
+            RecordingsAction::Delete(id) => {
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        store::delete(&store::resolve(&cluster, &id)?)?;
+                        Ok::<_, anyhow::Error>(format!("Deleted {}", id))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map_err(|e| format!("{:#}", e));
+                    let _ = tx.send(AppMessage::RecordingDone(result)).await;
+                });
+            }
+            RecordingsAction::Compare { base, other } => {
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        let base = store::resolve(&cluster, &base)?.report()?;
+                        let other = store::resolve(&cluster, &other)?.report()?;
+                        Ok::<_, anyhow::Error>(crate::recording::report::compare(&base, &other))
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                    .map_err(|e| format!("{:#}", e));
+                    let _ = tx.send(AppMessage::RecordingCompared(result)).await;
+                });
+            }
         }
     }
 

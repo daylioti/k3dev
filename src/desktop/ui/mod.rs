@@ -4,6 +4,7 @@
 mod commands;
 mod panels;
 mod pods;
+mod recordings;
 pub mod theme;
 pub(crate) mod traffic;
 pub mod widgets;
@@ -97,6 +98,7 @@ impl Render for Workspace {
             View::Output => self.render_output(window, cx),
             View::Diagnostics => self.render_diagnostics(cx),
             View::Traffic => self.render_traffic(window, cx),
+            View::Recordings => self.render_recordings(window, cx),
         };
 
         div()
@@ -270,6 +272,33 @@ impl Workspace {
             )
             .child(badge(label, color))
             .child(div().flex_1())
+            .when_some(self.recordings.active().cloned(), |row, rec| {
+                let id = rec.meta.id.clone();
+                let busy = self.recordings.busy;
+                row.child(
+                    div()
+                        .id("rec-badge")
+                        .cursor_pointer()
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.show_view(View::Recordings, cx)),
+                        )
+                        .child(badge(
+                            format!("REC {} {}", rec.label(), recordings::elapsed(&rec)),
+                            theme::red(),
+                        )),
+                )
+                .child(
+                    button("rec-stop", "Stop recording", ButtonKind::Secondary, !busy).when(
+                        !busy,
+                        |b| {
+                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                this.stop_recording(id.clone(), cx)
+                            }))
+                        },
+                    ),
+                )
+                .child(div().w(px(1.)).h(px(20.)).bg(theme::border()))
+            })
             .when_some(self.op.as_ref().map(|op| op.title.clone()), |row, title| {
                 row.child(
                     div()
@@ -426,6 +455,14 @@ impl Workspace {
                         "Commands",
                         command_count,
                         View::Commands,
+                        active,
+                        cx,
+                    ))
+                    .child(nav(
+                        "nav-recordings",
+                        "Recordings",
+                        None,
+                        View::Recordings,
                         active,
                         cx,
                     ))
@@ -637,6 +674,11 @@ impl Workspace {
                 format!("Delete pod {}/{}?", namespace, name),
                 "Pods owned by a controller (Deployment, StatefulSet…) are recreated.".into(),
                 "Delete pod",
+            ),
+            Some(Confirm::DeleteRecording { id }) => (
+                format!("Delete recording {}?", id),
+                "Its samples and report are removed for good.".into(),
+                "Delete recording",
             ),
             None => (String::new(), String::new(), ""),
         };

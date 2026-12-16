@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod k8s;
 pub mod keybindings;
 pub mod logging;
+pub mod recording;
 pub mod traffic;
 pub mod tty;
 pub mod ui;

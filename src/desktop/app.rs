@@ -38,8 +38,10 @@ use crate::ui::components::{ClusterAction, InputForm, OutputLine, OutputType};
 use crate::desktop::backend::{
     self, DetailKind, DiagnosticsKind, HostsOutcome, LoadedConfig, OpOutcome, PodRow, PodsUpdate,
 };
+use crate::desktop::recordings::RecordingsState;
 use crate::desktop::service_map::Traffic;
 use crate::desktop::ui::traffic::SharedPlan;
+use crate::recording::store;
 
 /// Seconds between refresh ticks; the slower refreshes run every N ticks.
 const TICK: Duration = Duration::from_secs(2);
@@ -55,6 +57,7 @@ pub enum View {
     Output,
     Diagnostics,
     Traffic,
+    Recordings,
 }
 
 pub struct RunningOp {
@@ -67,6 +70,7 @@ pub enum Confirm {
     Destroy,
     DeleteSnapshots,
     DeletePod { namespace: String, name: String },
+    DeleteRecording { id: String },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -239,6 +243,8 @@ pub struct Workspace {
     pub traffic_search_focus: FocusHandle,
     /// What the flow dots layer draws, left by the last paint of the map
     pub dot_plan: SharedPlan,
+    pub recordings: RecordingsState,
+    pub recording_name_focus: FocusHandle,
 
     // Chrome
     pub switcher: Option<Vec<(String, config_registry::ConfigEntry)>>,
@@ -313,6 +319,8 @@ impl Workspace {
             traffic: Traffic::new(),
             traffic_search_focus: cx.focus_handle(),
             dot_plan: SharedPlan::default(),
+            recordings: RecordingsState::default(),
+            recording_name_focus: cx.focus_handle(),
             switcher: None,
             notice: None,
             notice_seq: 0,
@@ -387,6 +395,8 @@ impl Workspace {
         self.sync_stats(cx);
         self.sync_traffic(cx);
         self.probe_commands(cx);
+        // The header's REC badge shows recordings any frontend started
+        self.refresh_recordings(cx);
     }
 
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
@@ -516,6 +526,11 @@ impl Workspace {
         self.diagnostics_running = false;
         self.confirm = None;
         self.input = None;
+        let name = std::mem::take(&mut self.recordings.name);
+        self.recordings = RecordingsState {
+            name,
+            ..RecordingsState::default()
+        };
     }
 
     fn clear_cluster_data(&mut self) {
@@ -991,6 +1006,12 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.view == View::Recordings {
+            if let Some(id) = self.recordings.step(delta) {
+                self.select_recording(id, cx);
+            }
+            return;
+        }
         if self.visible.is_empty() {
             return;
         }
@@ -1168,6 +1189,7 @@ impl Workspace {
                 self.run_cluster_action(ClusterAction::DeleteSnapshots, cx)
             }
             Some(Confirm::DeletePod { namespace, name }) => self.delete_pod(namespace, name, cx),
+            Some(Confirm::DeleteRecording { id }) => self.delete_recording(id, cx),
             None => {}
         }
         cx.notify();
@@ -1571,6 +1593,9 @@ impl Workspace {
         if entered && view == View::Ingress && self.is_running() {
             self.refresh_ingress(cx);
         }
+        if entered && view == View::Recordings {
+            self.refresh_recordings(cx);
+        }
         self.sync_stats(cx);
         self.sync_traffic(cx);
         cx.notify();
@@ -1662,6 +1687,224 @@ impl Workspace {
 
     // ── Misc ──────────────────────────────────────────────────────────────
 
+    // ── Recordings ────────────────────────────────────────────────────────
+
+    /// Re-read the cluster's recordings (their meta files)
+    pub fn refresh_recordings(&mut self, cx: &mut Context<Self>) {
+        if self.recordings.listing {
+            return;
+        }
+        self.recordings.listing = true;
+        let cluster = self.cluster_name().to_string();
+        self.run_bg(
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || store::list(Some(&cluster)))
+                    .await
+                    .unwrap_or_default()
+            },
+            |this, list, cx| {
+                this.recordings.listing = false;
+                let before = this.recordings.fingerprint();
+                if let Some(id) = this.recordings.set_items(list) {
+                    if this.view == View::Recordings {
+                        this.load_recording_report(id, cx);
+                    }
+                }
+                // Repaint only for a change, or for a running recording's clock
+                if this.recordings.fingerprint() != before || this.recordings.active().is_some() {
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    pub fn select_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.recordings.picking_base {
+            self.recordings.picking_base = false;
+            if let Some(other) = self.recordings.selected.clone() {
+                if other != id {
+                    self.compare_recordings(id, other, cx);
+                }
+            }
+            cx.notify();
+            return;
+        }
+        if self.recordings.select(&id) {
+            self.load_recording_report(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_recording_report(&mut self, id: String, cx: &mut Context<Self>) {
+        let cluster = self.cluster_name().to_string();
+        let lookup = id.clone();
+        self.run_bg(
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || store::resolve(&cluster, &lookup)?.report())
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+            },
+            move |this, report, cx| match report {
+                Ok(report) => {
+                    this.recordings.report = Some((id, report));
+                    cx.notify();
+                }
+                Err(e) => this.notify_user(format!("{:#}", e), OutputType::Error, cx),
+            },
+        );
+    }
+
+    pub fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.recordings.busy {
+            return;
+        }
+        self.recordings.busy = true;
+        self.focus.focus(window);
+        let config = Arc::clone(&self.cluster);
+        let name = self.recordings.name.trim().to_string();
+        let opts = crate::recording::StartOptions {
+            name: (!name.is_empty()).then_some(name),
+            ..Default::default()
+        };
+        self.run_bg(
+            cx,
+            async move { crate::recording::start(&config, opts).await },
+            |this, result, cx| {
+                this.recordings.busy = false;
+                match result {
+                    Ok(rec) => {
+                        let id = rec.meta.id.clone();
+                        this.notify_user(
+                            format!("Recording {}", rec.label()),
+                            OutputType::Success,
+                            cx,
+                        );
+                        this.recordings.select(&id);
+                        this.recordings.name.clear();
+                    }
+                    Err(e) => this.notify_user(format!("{:#}", e), OutputType::Error, cx),
+                }
+                this.refresh_recordings(cx);
+            },
+        );
+        cx.notify();
+    }
+
+    pub fn stop_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(rec) = self
+            .recordings
+            .items
+            .iter()
+            .find(|r| r.meta.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.recordings.busy = true;
+        self.run_bg(
+            cx,
+            async move { crate::recording::stop(&rec).await },
+            move |this, result, cx| {
+                this.recordings.busy = false;
+                match result {
+                    Ok(report) => {
+                        this.notify_user(
+                            format!("Stopped {}", report.label()),
+                            OutputType::Success,
+                            cx,
+                        );
+                        this.recordings.select(&id);
+                        this.recordings.report = Some((id, report));
+                    }
+                    Err(e) => this.notify_user(format!("{:#}", e), OutputType::Error, cx),
+                }
+                this.refresh_recordings(cx);
+            },
+        );
+        cx.notify();
+    }
+
+    fn delete_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        let cluster = self.cluster_name().to_string();
+        self.run_bg(
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || store::delete(&store::resolve(&cluster, &id)?))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+            },
+            |this, result, cx| {
+                if let Err(e) = result {
+                    this.notify_user(format!("{:#}", e), OutputType::Error, cx);
+                }
+                this.refresh_recordings(cx);
+            },
+        );
+    }
+
+    /// *Compare with…*: the next recording clicked becomes the base
+    pub fn pick_compare_base(&mut self, cx: &mut Context<Self>) {
+        self.recordings.picking_base = !self.recordings.picking_base;
+        cx.notify();
+    }
+
+    fn compare_recordings(&mut self, base: String, other: String, cx: &mut Context<Self>) {
+        let cluster = self.cluster_name().to_string();
+        self.run_bg(
+            cx,
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let base = store::resolve(&cluster, &base)?.report()?;
+                    let other = store::resolve(&cluster, &other)?.report()?;
+                    Ok::<_, anyhow::Error>(crate::recording::report::compare(&base, &other))
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r)
+            },
+            |this, result, cx| match result {
+                Ok(comparison) => {
+                    this.recordings.comparison = Some(comparison);
+                    cx.notify();
+                }
+                Err(e) => this.notify_user(format!("{:#}", e), OutputType::Error, cx),
+            },
+        );
+    }
+
+    pub fn on_recording_name_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ks = &ev.keystroke;
+        if ks.modifiers.control || ks.modifiers.platform || ks.modifiers.alt {
+            return;
+        }
+        match ks.key.as_str() {
+            "backspace" => {
+                self.recordings.name.pop();
+            }
+            "enter" => {
+                if self.is_running() && self.recordings.active().is_none() {
+                    self.start_recording(window, cx);
+                }
+            }
+            "up" | "down" | "tab" | "escape" => return,
+            _ => match ks.key_char.as_deref() {
+                Some(ch) if !ch.chars().any(char::is_control) => self.recordings.name.push_str(ch),
+                _ => return,
+            },
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub fn open_url(&mut self, url: String, cx: &mut Context<Self>) {
         cx.open_url(&url);
     }
@@ -1713,6 +1956,12 @@ impl Workspace {
             } else {
                 self.traffic.search.clear();
             }
+        } else if self.view == View::Recordings && self.recordings.picking_base {
+            self.recordings.picking_base = false;
+        } else if self.view == View::Recordings && self.recordings.comparison.is_some() {
+            self.recordings.comparison = None;
+        } else if self.view == View::Recordings && self.recording_name_focus.is_focused(window) {
+            self.focus.focus(window);
         } else if self.view == View::Traffic && self.traffic.has_selection() {
             self.traffic.clear_selection();
         } else if self.view == View::Traffic && !self.traffic.search.is_empty() {

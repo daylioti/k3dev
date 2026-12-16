@@ -61,6 +61,10 @@ on Linux, the administrator dialog on macOS).
   attached — the TUI types it into a shell tab instead — so one-shot and
   streaming commands (`drush cr`, `tail -f`) work, interactive ones (a shell,
   a REPL) need the TUI
+- Recordings: name and start a recording, stop it from the view or the
+  header's `REC` badge; the report shows summary tiles, CPU and memory charts
+  and a per-workload table; *Compare with…* puts two runs side by side with
+  the change in percent (see [recordings](features/recordings.md))
 - Diagnostics and preflight checks with live per-check results
 - Cluster switcher: every cluster recorded by k3dev, plus *Open config…*
 
@@ -73,7 +77,7 @@ command keybindings, info blocks and packet capture.
 |---|---|
 | `Ctrl/Cmd+R`, `F5` | Refresh everything |
 | `Ctrl/Cmd+F` | Focus the pod filter (on the service map: its search box) |
-| `↑` / `↓` | Select previous / next pod (on the service map: pair) |
+| `↑` / `↓` | Select previous / next pod (on the service map: pair; in recordings: recording) |
 | `+` / `-`, `0`, `1`, `F` | Service map: zoom in / out, fit, 100 %, zoom to the selection |
 | `Esc` | Close dialog or menu, clear filter, close pod detail, clear the map selection or search |
 | `Ctrl/Cmd+Q` | Quit |
@@ -132,11 +136,12 @@ src/desktop/
   launcher.rs  `desktop --install/--uninstall`
   app.rs       Workspace: all window state and the actions on it
   backend.rs   async work run on tokio, built on the cluster modules
+  recordings.rs  Recordings view state: list, selection, report, comparison
   service_map/ service map state: namespace folding (fold.rs), layout,
                curves and camera (scene.rs), pointer and easing (mod.rs)
   ui/          rendering: header/sidebar/dialogs (mod.rs), pods.rs, panels.rs,
-               commands.rs (custom commands, input dialog), traffic/
-               (service map and its side panel)
+               commands.rs (custom commands, input dialog), recordings.rs,
+               traffic/ (service map and its side panel)
 ```
 
 GPUI owns the main thread and its own executor; the cluster code needs tokio

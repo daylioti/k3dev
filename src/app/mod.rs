@@ -35,7 +35,7 @@ use crate::keybindings::KeybindingResolver;
 use crate::ui::components::{
     ActionBar, ClusterAction, ClusterSwitcher, CommandPalette, ConfirmPopup, DetailTab,
     DiagnosticsOverlay, HelpOverlay, InputForm, Menu, Output, OutputPopup, PodDetailPanel,
-    PodStats, ServiceMapView,
+    PodStats, RecordingsView, ServiceMapView,
 };
 use crate::ui::{AppLayout, Styles};
 use std::collections::{HashMap, HashSet};
@@ -103,6 +103,7 @@ pub enum AppMode {
     Shell,
     ClusterSwitch,
     ServiceMap,
+    Recordings,
 }
 
 /// Why [`App::run`] returned.
@@ -139,6 +140,7 @@ pub struct App {
     diagnostics_overlay: DiagnosticsOverlay,
     pod_detail_panel: PodDetailPanel,
     service_map: ServiceMapView,
+    recordings: RecordingsView,
     styles: Styles,
 
     // State
@@ -416,6 +418,7 @@ impl App {
             diagnostics_overlay: DiagnosticsOverlay::with_theme(theme),
             pod_detail_panel: PodDetailPanel::with_theme(theme),
             service_map: ServiceMapView::with_theme(theme),
+            recordings: RecordingsView::with_theme(theme),
             styles: Styles::from_theme(theme),
             focus: FocusArea::Content,
             mode: AppMode::Normal,
@@ -678,6 +681,7 @@ impl App {
                         self.spawn_missing_hosts_check();
                     }
                     RefreshTask::StatsRefresh => {
+                        self.spawn_recordings_refresh();
                         self.spawn_pod_stats_check();
                         self.spawn_pending_pods_check();
                         self.spawn_pull_progress_check();
@@ -972,6 +976,9 @@ impl App {
         if self.mode == AppMode::ServiceMap {
             self.service_map.render(frame, frame.area());
         }
+        if self.mode == AppMode::Recordings {
+            self.recordings.render(frame, frame.area());
+        }
     }
 
     /// Render the bottom version line, outside all panel borders. Shows the
@@ -982,6 +989,13 @@ impl App {
             format!(" {} v{}", env!("CARGO_PKG_NAME"), env!("K3DEV_VERSION")),
             self.styles.muted_text,
         )];
+
+        if let Some(badge) = self.recordings.badge(chrono::Utc::now()) {
+            spans.push(ratatui::text::Span::styled(
+                format!("  {}", badge),
+                self.styles.error_text,
+            ));
+        }
 
         if let Some(latest) = &self.update_available_version {
             spans.push(ratatui::text::Span::styled(

@@ -10,6 +10,7 @@ mod output;
 mod output_popup;
 mod pod_detail_panel;
 mod pod_stats;
+mod recordings;
 mod service_map;
 pub mod shell_view;
 
@@ -28,4 +29,5 @@ pub use output::{Output, OutputLine, OutputType};
 pub use output_popup::OutputPopup;
 pub use pod_detail_panel::{DetailTab, PodDetailPanel};
 pub use pod_stats::{ContainerPullInfo, PodStat, PodState, PodStats};
+pub use recordings::{RecordingsAction, RecordingsView};
 pub use service_map::ServiceMapView;
