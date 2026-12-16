@@ -1,0 +1,6 @@
+infrastructure:
+  cluster_name: shop
+  domain: shop.test
+  limits:
+    cpu: 4
+    memory: 6Gi

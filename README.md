@@ -2,6 +2,8 @@
 
 A TUI and desktop app for managing local K3s clusters in Docker — one binary.
 
+**[Website and guides](https://daylioti.github.io/k3dev/)** · **[Recordings demo](https://daylioti.github.io/k3dev/demo)**
+
 ![License](https://img.shields.io/badge/license-MIT-blue)
 ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-lightgrey)
 

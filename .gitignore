@@ -28,5 +28,11 @@ assets/
 # Local config files (use k3dev.example.yml as template)
 k3dev.yml
 k3dev.yml.disabled
+!examples/*/k3dev.yml
 
 test
+
+# Website build
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/
