@@ -244,6 +244,15 @@ impl App {
             return;
         }
 
+        // Handle recordings overlay mode (modal)
+        if self.mode == AppMode::Recordings {
+            let action = self
+                .recordings
+                .handle_key(code, action == KeyAction::Recordings);
+            self.apply_recordings_action(action);
+            return;
+        }
+
         // Don't handle other keys while executing
         if self.is_executing {
             return;
@@ -310,6 +319,10 @@ impl App {
                 }
                 KeyAction::SwitchCluster => {
                     self.open_cluster_switcher();
+                }
+                // Past recordings read and compare without a cluster
+                KeyAction::Recordings => {
+                    self.open_recordings();
                 }
                 KeyAction::MoveUp => {
                     self.handle_up();
@@ -487,6 +500,9 @@ impl App {
             KeyAction::ServiceMap => {
                 self.open_service_map();
             }
+            KeyAction::Recordings => {
+                self.open_recordings();
+            }
             KeyAction::MoveUp => {
                 for _ in 0..count {
                     self.handle_up();
@@ -594,6 +610,7 @@ impl App {
             }
             // Pasting into the menu would fire a keybinding per character
             AppMode::Normal => {}
+            AppMode::Recordings => self.recordings.paste(&text),
             _ => {
                 for c in text.chars() {
                     let code = match c {

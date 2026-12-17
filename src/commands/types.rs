@@ -26,6 +26,7 @@ pub enum PaletteCommandId {
     AppUpdateHosts,
     AppSwitchCluster,
     AppServiceMap,
+    AppRecordings,
     AppHelp,
     AppQuit,
 
@@ -53,6 +54,7 @@ impl PaletteCommandId {
             Self::AppUpdateHosts => "app:update-hosts",
             Self::AppSwitchCluster => "app:switch-cluster",
             Self::AppServiceMap => "app:service-map",
+            Self::AppRecordings => "app:recordings",
             Self::AppHelp => "app:help",
             Self::AppQuit => "app:quit",
             Self::NavFocusMenu => "nav:focus-menu",

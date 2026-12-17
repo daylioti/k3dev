@@ -21,6 +21,7 @@ mod hooks;
 mod k8s;
 mod keybindings;
 mod logging;
+mod recording;
 mod traffic;
 mod tty;
 mod ui;
@@ -156,6 +157,15 @@ enum CliCommand {
         /// Arguments passed to docker CLI
         #[arg(allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+    /// Record cluster resource usage over a time window, and compare windows
+    /// (e.g. before and after a change, under the same load).
+    Record {
+        /// Machine-readable output
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: recording::cli::RecordCommand,
     },
     /// Capture network traffic to a .pcap file (Wireshark-compatible).
     ///
@@ -373,6 +383,9 @@ async fn run(cli: Cli) -> Result<()> {
                     *open,
                 )
                 .await?
+            }
+            CliCommand::Record { json, action } => {
+                recording::cli::run(action, *json, config_path).await?
             }
             _ => {
                 if let Some(action) = cmd.as_cluster_action() {

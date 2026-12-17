@@ -104,6 +104,22 @@ pub enum AppMessage {
     /// Service map stream update, tagged with the stream's generation
     ServiceMapUpdate(u64, crate::traffic::Update),
 
+    /// The cluster's recordings, oldest first
+    RecordingsLoaded(Vec<crate::recording::Recording>),
+
+    /// A recording's report (id, report or why it couldn't be read)
+    RecordingReport(String, Result<Box<crate::recording::Report>, String>),
+
+    /// A recording started from the overlay; it gets selected
+    RecordingStarted(String),
+
+    /// A recording started, stopped or was deleted: a line to show, or the
+    /// error
+    RecordingDone(Result<String, String>),
+
+    /// Two recordings compared
+    RecordingCompared(Result<crate::recording::report::Comparison, String>),
+
     /// Image architecture data for pods (pod_key → architecture string)
     ImageArchUpdated(HashMap<String, String>),
 
@@ -551,6 +567,33 @@ impl App {
                     self.service_map.apply(update);
                 }
             }
+            AppMessage::RecordingsLoaded(list) => {
+                if let Some(id) = self.recordings.set_recordings(list) {
+                    if self.mode == AppMode::Recordings {
+                        self.load_recording_report(id);
+                    }
+                }
+            }
+            AppMessage::RecordingReport(id, report) => match report {
+                Ok(report) => self.recordings.set_report(&id, *report),
+                Err(e) => self.recordings.set_message(e, true),
+            },
+            AppMessage::RecordingStarted(id) => {
+                self.recordings.select(&id);
+                self.load_recording_report(id);
+            }
+            AppMessage::RecordingDone(result) => {
+                self.recordings.set_busy(false);
+                match result {
+                    Ok(line) => self.recordings.set_message(line, false),
+                    Err(e) => self.recordings.set_message(e, true),
+                }
+                self.spawn_recordings_refresh();
+            }
+            AppMessage::RecordingCompared(result) => match result {
+                Ok(comparison) => self.recordings.set_comparison(comparison),
+                Err(e) => self.recordings.set_message(e, true),
+            },
             AppMessage::RunningClustersLoaded(running) => {
                 self.cluster_switcher.apply_running(&running);
             }

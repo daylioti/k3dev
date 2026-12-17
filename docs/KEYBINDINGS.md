@@ -18,6 +18,7 @@ This document provides a quick reference for all k3dev keyboard shortcuts.
 | `H` | Update /etc/hosts with ingress entries |
 | `c` | Switch to another cluster |
 | `g` | Open the service map (traffic between workloads) |
+| `R` | Open recordings (resource usage over a window, before/after) |
 
 ### Service Map
 
@@ -27,6 +28,19 @@ This document provides a quick reference for all k3dev keyboard shortcuts.
 | `k` / `Up` | Select the previous pair |
 | `n` | Show / hide the node's own traffic (probes, API server) |
 | `Esc` / `q` / `g` | Close the map |
+
+### Recordings
+
+| Key | Action |
+|-----|--------|
+| `j` / `Down`, `k` / `Up` | Select a recording (its report shows below) |
+| `s` | Stop the running recording, or name and start a new one (`Enter` starts, `Esc` cancels) |
+| `m` | Mark the selected recording as the base for a comparison |
+| `c` | Compare the selected recording with the base |
+| `D` | Delete the selected recording (asks first) |
+| `PgUp` / `PgDn` | Scroll the report |
+| `Esc` | Back from a comparison, else close |
+| `q` / `R` | Close |
 
 ### Navigation
 
@@ -126,6 +140,7 @@ Supported modifiers:
 | `update_hosts` | `H` | Update /etc/hosts file |
 | `switch_cluster` | `c` | Open the cluster switcher |
 | `service_map` | `g` | Open the service map |
+| `recordings` | `R` | Open recordings |
 | `cancel` | `Ctrl+c` | Cancel running operation |
 | `move_up` | `k` | Navigate up |
 | `move_down` | `j` | Navigate down |

@@ -22,6 +22,7 @@ pub use docker::{ContainerPullProgress, ContainerStats, DockerManager, PullPhase
 pub use ingress::{
     HostsUpdateResult, IngressEntry, IngressHealthChecker, IngressHealthStatus, IngressManager,
 };
+pub(crate) use k3s::ensure_agent;
 pub use k3s::{ClusterStatus, K3sManager};
 pub use platform::PlatformInfo;
 pub use port_forward::PortForwardDetector;

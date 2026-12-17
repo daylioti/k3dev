@@ -828,7 +828,7 @@ impl DockerManager {
     /// run: not this machine with remote Docker or a Docker Desktop VM, and
     /// more than this process sees when it is confined to fewer CPUs. Asked
     /// once; the local count stands in until the daemon answers.
-    async fn daemon_cpus(&self) -> f64 {
+    pub(crate) async fn daemon_cpus(&self) -> f64 {
         self.daemon_cpus
             .get_or_try_init(|| async {
                 let info = self.client.info().await?;

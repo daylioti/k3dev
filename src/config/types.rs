@@ -163,6 +163,8 @@ pub struct KeybindingsConfig {
     #[serde(default)]
     pub service_map: Option<String>,
     #[serde(default)]
+    pub recordings: Option<String>,
+    #[serde(default)]
     pub cancel: Option<String>,
 
     // Navigation

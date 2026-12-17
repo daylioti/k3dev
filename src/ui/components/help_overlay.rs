@@ -133,6 +133,10 @@ impl HelpOverlay {
                         get_binding(&KeyAction::ServiceMap, "g"),
                         "Service map (traffic between pods)".to_string(),
                     ),
+                    (
+                        get_binding(&KeyAction::Recordings, "R"),
+                        "Recordings (resource usage before/after)".to_string(),
+                    ),
                     ("/".to_string(), "Search/filter menu".to_string()),
                     (
                         get_binding(&KeyAction::Help, "?"),

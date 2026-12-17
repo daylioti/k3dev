@@ -19,6 +19,7 @@ A TUI and desktop app for managing local K3s clusters in Docker — one binary.
 - **Custom Commands** - Hierarchical command menus with placeholders and keybind shortcuts, from the config file and from labelled ConfigMaps in the cluster (watched live)
 - **Resource Monitoring** - CPU and memory stats for containers and pods
 - **Resource Limits** - Hard CPU and memory caps per cluster (k3s and every pod together), with pod usage shown as a share of them
+- **Recordings** - Measure CPU, memory, throttling, network and disk I/O per workload over a window (e.g. a load test) and compare before/after, from the TUI, the desktop app or `k3dev record` in scripts
 - **Hooks** - Run shell commands on `on_cluster_available` / `on_services_deployed` / `on_snapshot_created`
 - **Docker Passthrough** - `k3dev docker ...` targets the cluster's Docker daemon
 - **Themes** - Fallout, Cyberpunk, and Nord
@@ -201,6 +202,12 @@ k3dev exec POD [-n NS] [--cmd /bin/sh]   # Interactive shell into a pod
 k3dev delete-pod POD [-n NS]             # Delete a pod
 k3dev restart-pod POD [-n NS]            # Delete and let deployment recreate
 
+# Recordings — resource usage over a window, compared before/after
+k3dev record start --name before         # prints the id
+k3dev record stop                        # prints the report
+k3dev record run --name after -- CMD...  # record exactly while CMD runs
+k3dev record compare before after
+
 # Docker passthrough — targets the cluster's Docker daemon
 k3dev docker ps
 k3dev docker images
@@ -225,6 +232,7 @@ See [docs/CLI.md](docs/CLI.md) for the full reference.
 | `H` | Update /etc/hosts |
 | `c` | Switch cluster |
 | `g` | Service map |
+| `R` | Recordings |
 
 Vim-style number prefixes supported (e.g., `3j`).
 

@@ -7,6 +7,7 @@
 mod app;
 mod backend;
 mod launcher;
+mod recordings;
 mod service_map;
 mod ui;
 

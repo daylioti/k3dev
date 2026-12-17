@@ -17,7 +17,9 @@ use crate::k8s::K8sClient;
 use crate::ui::components::{ClusterAction, OutputLine, OutputType};
 
 /// Load config and build a ClusterConfig arc
-fn load_cluster_config(config_path: Option<&str>) -> (crate::config::Config, Arc<ClusterConfig>) {
+pub(crate) fn load_cluster_config(
+    config_path: Option<&str>,
+) -> (crate::config::Config, Arc<ClusterConfig>) {
     let (config, cluster_config, _) = load_cluster_config_with_path(config_path);
     (config, cluster_config)
 }

@@ -16,6 +16,7 @@ mod setup;
 mod snapshots;
 mod status;
 
+pub(crate) use setup::ensure_agent;
 pub use status::ClusterStatus;
 
 /// Outcome of a cluster start operation
@@ -58,7 +59,7 @@ impl K3sManager {
     /// CLI contract version of the embedded k3dev-agent. Bump in lockstep with
     /// `agent/src/main.rs::VERSION` so a stale agent baked into a prebuilt image
     /// is replaced instead of silently reported as present.
-    pub(crate) const AGENT_VERSION: &'static str = "4";
+    pub(crate) const AGENT_VERSION: &'static str = "6";
 
     /// Version of the embedded k3dev-criproxy. Bump in lockstep with
     /// `criproxy/src/main.rs::VERSION` whenever the proxy changes, so clusters
