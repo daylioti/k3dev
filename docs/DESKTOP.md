@@ -13,16 +13,18 @@ in one shows up in the other's cluster switcher.
 |---|---|
 | Terminal UI | `k3dev` in a terminal |
 | Desktop window | `k3dev desktop` (alias `k3dev gui`) |
-| An app-launcher entry | `k3dev desktop --install` once |
+| An applications menu entry | `k3dev desktop --install` once |
 | A specific config | `k3dev -c path/to/k3dev.yml desktop` (works with `--install` too) |
+
+### In the applications menu
 
 `k3dev desktop --install` points the launcher at the binary it was run from:
 
 - **Linux**: two entries in `~/.local/share/applications` (`$XDG_DATA_HOME`) —
   *k3dev* opens the window, *k3dev (terminal)* opens the TUI in your terminal
   emulator — plus an icon. Re-run it after moving the binary.
-- **macOS**: `~/Applications/k3dev.app`, which opens the window; it can be kept
-  in the Dock and found by Spotlight.
+- **macOS**: `~/Applications/k3dev.app`, which opens the window; it shows up
+  among the applications and in Spotlight, and can be kept in the Dock.
 
 `k3dev desktop --uninstall` removes them. The install script runs `--install`
 for you when it finds a graphical session (set `K3DEV_NO_LAUNCHER=1` to skip).
@@ -30,6 +32,29 @@ for you when it finds a graphical session (set `K3DEV_NO_LAUNCHER=1` to skip).
 A bare `k3dev` started without a terminal — double-clicked in a file manager,
 or run from a launcher entry you wrote yourself — opens the window instead of
 failing to set up the TUI.
+
+### In the system tray
+
+While it runs, the app has an icon in the system tray, or the menu bar on
+macOS, that tells the cluster's state: on Linux by the colour of its dot (green
+running, yellow busy, grey stopped, red when Docker is down), on macOS by a
+filled centre while the cluster runs. Its menu names the cluster and its
+status, opens the window, starts, stops and restarts the cluster, and quits.
+On Linux a click on the icon opens the window straight away.
+
+Closing the window leaves k3dev in the tray, and an operation that is running
+carries on. The window comes back as it was: from the tray, or by starting
+k3dev again. If an operation fails meanwhile, it opens by itself to show why.
+*Quit k3dev* in the menu or `Ctrl/Cmd+Q` ends the app.
+
+Starting k3dev again with the same config file brings up the window that is
+already there. Another config file gets a window and an icon of its own.
+
+On Linux the icon needs a panel that shows StatusNotifierItem icons: KDE
+Plasma, Waybar, most other panels, or GNOME with the
+[AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/),
+which Ubuntu includes. Without one there is no icon, and closing the window
+quits.
 
 Hook commands run as they do for the headless CLI: a prompt (`sudo`, an SSO
 login) goes to the terminal the app was launched from, if any. Updating
@@ -80,7 +105,7 @@ command keybindings, info blocks and packet capture.
 | `↑` / `↓` | Select previous / next pod (on the service map: pair; in recordings: recording) |
 | `+` / `-`, `0`, `1`, `F` | Service map: zoom in / out, fit, 100 %, zoom to the selection |
 | `Esc` | Close dialog or menu, clear filter, close pod detail, clear the map selection or search |
-| `Ctrl/Cmd+Q` | Quit |
+| `Ctrl/Cmd+Q` | Quit, the tray icon included |
 
 In a command's input dialog, `Tab` / `Shift+Tab` move between fields, `↑` /
 `↓` move within a select or multi-select (between fields otherwise), `Space`
@@ -117,11 +142,13 @@ sudo apt-get install -y pkg-config libfreetype-dev libxkbcommon-x11-dev
 macOS needs only the Xcode command line tools (shaders are compiled at
 runtime, so the Metal toolchain is not required).
 
-GPUI builds from `vendor/gpui`: the crates.io release with two changes for
+GPUI builds from `vendor/gpui`: the crates.io release with four changes for
 Linux. Its Wayland client no longer aborts at startup when a compositor sends
-modifiers or keys before a usable keymap, and windows no longer run frames
-while nothing changes (see below). `[patch.crates-io]` in `Cargo.toml` says
-what changed; drop it once a release covers both.
+modifiers or keys before a usable keymap, windows no longer run frames while
+nothing changes (see below), the app outlives its last window, and a window
+can take the focus with a launcher's or panel's activation token.
+`[patch.crates-io]` in `Cargo.toml` says what changed; drop it once a release
+covers them.
 
 For a terminal-only binary, without those packages:
 
@@ -133,8 +160,11 @@ cargo build --release --no-default-features
 
 ```
 src/desktop/
-  mod.rs       entry point: window, key bindings, menus
+  mod.rs       entry point: window, key bindings, menus, life in the tray
   launcher.rs  `desktop --install/--uninstall`
+  tray.rs      tray icon and its menu (D-Bus on Linux, the menu bar on macOS)
+  instance.rs  one app per config file: a later start reaches the first
+  icon.rs      the icon as the tray and the macOS bundle need it
   app.rs       Workspace: all window state and the actions on it
   backend.rs   async work run on tokio, built on the cluster modules
   recordings.rs  Recordings view state: list, selection, report, comparison
@@ -157,7 +187,9 @@ listing. While Pods is open, CPU and memory stream from the stats agent in
 the cluster container (`k3dev-agent --watch`): one exec for as long as the
 view is open, instead of one every 2 seconds, which costs the Docker daemon
 and containerd more than the window does. The agent ends when the view
-closes or the app quits. With an agent installed by an older k3dev, stats are
+closes or the app quits. With the window closed only the cluster's status
+is still polled, for the tray; `Workspace` outlives the window and the next one
+shows it again. With an agent installed by an older k3dev, stats are
 sampled one exec at a time until the cluster is next started, which replaces
 it. Results from a previous cluster are dropped after a switch.
 

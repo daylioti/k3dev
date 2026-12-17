@@ -11,7 +11,7 @@ A TUI and desktop app for managing local K3s clusters in Docker — one binary.
 
 - **Cluster Lifecycle** - Start, stop, restart, and delete K3s clusters
 - **Fast Startup via Snapshots** - First start creates a snapshot image; subsequent starts take seconds
-- **Desktop App** - The same cluster, pods, logs, ingress, custom commands and diagnostics in a native window (`k3dev desktop`)
+- **Desktop App** - The same cluster, pods, logs, ingress, custom commands and diagnostics in a native window (`k3dev desktop`), with a system tray icon to start and stop the cluster from
 - **Headless CLI Mode** - Run cluster actions, diagnostics, and pod operations without the TUI
 - **Diagnostics & Preflight Checks** - Verify the cluster is healthy or ready to start
 - **Image Pull Progress** - Byte-level progress bars for Docker image pulls
@@ -105,7 +105,7 @@ The desktop app needs a few system development packages on Linux — see
 ```bash
 k3dev                     # terminal UI
 k3dev desktop             # desktop app
-k3dev desktop --install   # add the desktop app (and the TUI) to the app launcher
+k3dev desktop --install   # add the desktop app (and the TUI) to the applications menu
 ```
 
 See [docs/DESKTOP.md](docs/DESKTOP.md) for what the desktop app covers.

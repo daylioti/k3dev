@@ -47,6 +47,9 @@ Other ways:
   others also contain the [desktop app](DESKTOP.md#which-binaries-include-it)
 - [from source](DESKTOP.md#building-from-source)
 
+After one of these, `k3dev desktop --install` adds k3dev to the applications
+menu.
+
 ## 3. Start a cluster
 
 Put a `k3dev.yml` in your project:

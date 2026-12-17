@@ -35,7 +35,7 @@ use ui::components::ClusterAction;
 #[command(about = "TUI and desktop app for local k3s cluster development")]
 struct Cli {
     /// Path to configuration file
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, env = "K3DEV_CONFIG")]
     config: Option<String>,
 
     #[command(subcommand)]
