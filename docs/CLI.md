@@ -6,7 +6,7 @@ Running `k3dev` with no arguments launches the interactive TUI (or, when started
 
 | Flag | Description |
 |------|-------------|
-| `-c, --config <PATH>` | Override the config file location. Applies to every subcommand. |
+| `-c, --config <PATH>` | Override the config file location. Applies to every subcommand. `K3DEV_CONFIG` sets it too. |
 | `-h, --help` | Print help |
 | `-V, --version` | Print version |
 
