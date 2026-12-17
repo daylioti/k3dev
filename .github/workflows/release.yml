@@ -14,7 +14,8 @@ env:
 jobs:
   build-linux:
     name: Build ${{ matrix.target }}
-    runs-on: ubuntu-latest
+    # The glibc build runs only where glibc is at least as new as here
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

@@ -99,8 +99,9 @@ The glibc builds link `libxcb`, `libxkbcommon` and `libxkbcommon-x11` (and
 `libfreetype` on aarch64; Wayland, fontconfig and Vulkan are loaded at
 runtime), so they need those libraries installed even to run the TUI — on
 Debian/Ubuntu, `libxkbcommon-x11-0` and `libfreetype6`. They are present on
-any desktop install; on a headless server use the musl build, which the
-install script picks automatically when they are missing.
+any desktop install; on a headless server use the musl build. They also need
+glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40). The install script
+picks the musl build when either is missing.
 
 At runtime the window needs Wayland or X11 and a Vulkan driver on Linux.
 
