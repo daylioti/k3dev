@@ -29,12 +29,12 @@ capture…) slot in without changing the commands or the file layout.
   ```
 
 - **TUI:** `R` opens *Recordings*: start/stop with `s`, the selected
-  recording's report on the right, `m` marks a base and `c` compares the
+  recording's report below the list, `m` marks a base and `c` compares the
   selected recording with it. A red `● REC` in the footer shows while one is
   running.
 - **Desktop:** *Recordings* in the sidebar: a name field and *Start
   recording*, the list of recordings, and the selected one's report (summary
-  tiles, a CPU chart, a per-workload table). *Compare with…* puts two runs side
+  tiles, CPU and memory charts, a per-workload table). *Compare with…* puts two runs side
   by side. While a recording runs, the header shows `● REC 0:42` with *Stop*.
 
 A recording runs in its own background process, so it keeps going when the
