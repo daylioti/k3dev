@@ -83,36 +83,13 @@ get_latest_version() {
     echo "$version"
 }
 
-# Download and install
-install() {
-    local os arch variant artifact version download_url
-
-    os=$(detect_os)
-    arch=$(detect_arch)
-
-    # Determine variant (musl or gnu, Linux only)
-    variant=""
-    if [[ "$os" == "linux" ]] && is_musl; then
-        variant="-musl"
-        info "Detected musl libc"
-    elif [[ "$os" == "linux" ]] && ! has_desktop_libs; then
-        variant="-musl"
-        warn "Desktop app libraries not found: installing the static build (terminal UI only)."
-        warn "For the desktop app, install them (Debian/Ubuntu: libxkbcommon-x11-0 libfreetype6) and re-run."
-    fi
-
-    artifact="${BINARY_NAME}-${os}-${arch}${variant}"
-
-    info "Detecting latest version..."
-    version=$(get_latest_version)
-    info "Latest version: ${version}"
+# Download a release asset into $tmp_dir and verify its checksum
+download() {
+    local version="$1" artifact="$2" download_url checksum_url sha_cmd expected actual
 
     download_url="https://github.com/${REPO}/releases/download/${version}/${artifact}"
 
     info "Downloading ${artifact}..."
-    tmp_dir=$(mktemp -d)
-    trap 'rm -rf "$tmp_dir"' EXIT
-
     if ! curl -fsSL "$download_url" -o "${tmp_dir}/${BINARY_NAME}"; then
         error "Failed to download from ${download_url}"
     fi
@@ -141,14 +118,51 @@ install() {
         fi
         cd - >/dev/null
     fi
+    chmod +x "${tmp_dir}/${BINARY_NAME}"
+}
 
-    # Create install directory
+# Download and install
+install() {
+    local os arch variant artifact version
+
+    os=$(detect_os)
+    arch=$(detect_arch)
+
+    # Determine variant (musl or gnu, Linux only)
+    variant=""
+    if [[ "$os" == "linux" ]] && is_musl; then
+        variant="-musl"
+        info "Detected musl libc"
+    elif [[ "$os" == "linux" ]] && ! has_desktop_libs; then
+        variant="-musl"
+        warn "Desktop app libraries not found: installing the static build (terminal UI only)."
+        warn "For the desktop app, install them (Debian/Ubuntu: libxkbcommon-x11-0 libfreetype6) and re-run."
+    fi
+
+    artifact="${BINARY_NAME}-${os}-${arch}${variant}"
+
+    info "Detecting latest version..."
+    version=$(get_latest_version)
+    info "Latest version: ${version}"
+
+    # Next to its destination: /tmp may not allow running what is in it
     mkdir -p "$INSTALL_DIR"
+    tmp_dir=$(mktemp -d "${INSTALL_DIR}/.k3dev.XXXXXX")
+    trap 'rm -rf "$tmp_dir"' EXIT
+
+    download "$version" "$artifact"
+
+    # The glibc build doesn't start on a system with an older glibc than the
+    # one it was built against
+    if [[ "$os" == "linux" && -z "$variant" ]] && ! "${tmp_dir}/${BINARY_NAME}" --version >/dev/null 2>&1; then
+        variant="-musl"
+        warn "The build with the desktop app doesn't run on this system: installing the static build (terminal UI only)."
+        download "$version" "${artifact}${variant}"
+    fi
 
     # Install binary
     info "Installing to ${INSTALL_DIR}/${BINARY_NAME}..."
     mv "${tmp_dir}/${BINARY_NAME}" "${INSTALL_DIR}/${BINARY_NAME}"
-    chmod +x "${INSTALL_DIR}/${BINARY_NAME}"
 
     success "k3dev ${version} installed successfully!"
 
