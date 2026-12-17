@@ -582,7 +582,13 @@ pub(crate) mod tests {
         // One recorder per recording
         assert!(r.hold_lock().is_err());
         drop(lock);
-        assert_eq!(r.status(), Status::Interrupted);
+        // A process another test is starting holds the lock too, until its
+        // exec closes the file
+        let released = (0..500).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            r.status() == Status::Interrupted
+        });
+        assert!(released);
         let _ = std::fs::remove_dir_all(&root);
     }
 
