@@ -4133,6 +4133,13 @@ impl Window {
         self.platform_window.activate();
     }
 
+    /// Like [`Window::activate_window`], on behalf of another program that
+    /// passed on its activation token. Wayland compositors tend to refuse
+    /// focus to a window that asks for it without one.
+    pub fn activate_window_with_token(&self, token: String) {
+        self.platform_window.activate_with_token(token);
+    }
+
     /// Minimize the current window at the platform level.
     pub fn minimize_window(&self) {
         self.platform_window.minimize();

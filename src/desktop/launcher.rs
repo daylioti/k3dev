@@ -2,12 +2,14 @@
 //! application launcher, pointing at this binary.
 //!
 //! Linux gets two XDG entries — the window, and the TUI in a terminal — plus
-//! an icon. macOS gets a minimal `~/Applications/k3dev.app` whose executable
-//! is a script that runs this binary's `desktop` subcommand.
+//! an icon. macOS gets a minimal `~/Applications/k3dev.app`: the icon, and as
+//! its executable a script that runs this binary's `desktop` subcommand.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+
+use crate::desktop::icon;
 
 /// The binary and config file the launcher entries should run.
 struct Target {
@@ -85,8 +87,6 @@ pub fn uninstall() -> Result<()> {
 mod platform {
     use super::*;
 
-    const ICON: &str = include_str!("icon.svg");
-
     fn data_dir() -> Result<PathBuf> {
         dirs::data_dir().context("Cannot determine the XDG data directory")
     }
@@ -102,12 +102,12 @@ mod platform {
     }
 
     pub(super) fn write_entries(target: &Target) -> Result<Vec<PathBuf>> {
-        let (gui, tui, icon) = paths()?;
+        let (gui, tui, icon_path) = paths()?;
         let args = target.args();
         let entries = [
             (gui, desktop_entry(&args, true)),
             (tui, desktop_entry(&args, false)),
-            (icon, ICON.to_string()),
+            (icon_path, icon::SVG.to_string()),
         ];
         for (path, content) in &entries {
             if let Some(parent) = path.parent() {
@@ -192,9 +192,23 @@ mod platform {
 
     pub(super) fn write_entries(target: &Target) -> Result<Vec<PathBuf>> {
         let bundle = bundle()?;
+        // A new bundle rather than new files in the old one: macOS keeps
+        // showing the icon it cached for a bundle that looks unchanged
+        match std::fs::remove_dir_all(&bundle) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("Failed to replace {}", bundle.display()));
+            }
+            _ => {}
+        }
         let macos = bundle.join("Contents/MacOS");
-        std::fs::create_dir_all(&macos)
-            .with_context(|| format!("Failed to create {}", macos.display()))?;
+        let resources = bundle.join("Contents/Resources");
+        for dir in [&macos, &resources] {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("Failed to create {}", dir.display()))?;
+        }
+        let icon_path = resources.join("k3dev.icns");
+        std::fs::write(&icon_path, icon::icns()?)
+            .with_context(|| format!("Failed to write {}", icon_path.display()))?;
 
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -205,6 +219,7 @@ mod platform {
   <key>CFBundleDisplayName</key><string>k3dev</string>
   <key>CFBundleIdentifier</key><string>io.github.daylioti.k3dev</string>
   <key>CFBundleExecutable</key><string>k3dev</string>
+  <key>CFBundleIconFile</key><string>k3dev</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{}</string>
   <key>NSHighResolutionCapable</key><true/>

@@ -16,8 +16,8 @@ Config resolution (when `--config` is not provided) follows the same order as th
 
 | Command | Description |
 |---------|-------------|
-| `k3dev desktop` | Open the desktop app (alias `k3dev gui`). Not in the `-musl` builds. |
-| `k3dev desktop --install` | Add launcher entries for the desktop app and the TUI, pointing at this binary (and at `--config`, if given). |
+| `k3dev desktop` | Open the desktop app (alias `k3dev gui`), or the window of the one already running for this config. Not in the `-musl` builds. |
+| `k3dev desktop --install` | Add applications menu entries for the desktop app and the TUI, pointing at this binary (and at `--config`, if given). |
 | `k3dev desktop --uninstall` | Remove those launcher entries. |
 
 See [DESKTOP.md](DESKTOP.md).

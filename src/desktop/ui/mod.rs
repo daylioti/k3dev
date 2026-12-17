@@ -171,44 +171,13 @@ impl Render for Workspace {
 
 impl Workspace {
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let status = self.status;
-        let (label, color) = status_label(status);
-        let idle = self.op.is_none();
-
-        let can_start = idle
-            && matches!(
-                status,
-                Some(
-                    ClusterStatus::Stopped
-                        | ClusterStatus::NotCreated
-                        | ClusterStatus::Paused
-                        | ClusterStatus::Unknown
-                )
-            );
-        let can_stop = idle
-            && matches!(
-                status,
-                Some(ClusterStatus::Running | ClusterStatus::Starting | ClusterStatus::Paused)
-            );
-        let can_restart = idle && status == Some(ClusterStatus::Running);
-        let can_destroy = idle
-            && matches!(
-                status,
-                Some(
-                    ClusterStatus::Running
-                        | ClusterStatus::Stopped
-                        | ClusterStatus::Paused
-                        | ClusterStatus::Starting
-                        | ClusterStatus::Unknown
-                )
-            );
-
+        let (label, color) = status_label(self.status);
         let action_button = |id: &'static str,
                              text: &'static str,
                              kind: ButtonKind,
-                             enabled: bool,
                              action: ClusterAction,
                              cx: &mut Context<Self>| {
+            let enabled = self.allows(action);
             button(id, text, kind, enabled).when(enabled, |b| {
                 b.on_click(cx.listener(move |this, _, _, cx| this.request_action(action, cx)))
             })
@@ -315,7 +284,6 @@ impl Workspace {
                 "start",
                 "Start",
                 ButtonKind::Primary,
-                can_start,
                 ClusterAction::Start,
                 cx,
             ))
@@ -323,7 +291,6 @@ impl Workspace {
                 "stop",
                 "Stop",
                 ButtonKind::Secondary,
-                can_stop,
                 ClusterAction::Stop,
                 cx,
             ))
@@ -331,7 +298,6 @@ impl Workspace {
                 "restart",
                 "Restart",
                 ButtonKind::Secondary,
-                can_restart,
                 ClusterAction::Restart,
                 cx,
             ))
@@ -339,7 +305,6 @@ impl Workspace {
                 "destroy",
                 "Destroy",
                 ButtonKind::Danger,
-                can_destroy,
                 ClusterAction::Destroy { all: false },
                 cx,
             ))

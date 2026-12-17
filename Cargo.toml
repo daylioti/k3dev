@@ -37,7 +37,7 @@ pkg-url = "{ repo }/releases/download/v{ version }/k3dev-macos-aarch64"
 default = ["desktop"]
 # Desktop app (`k3dev desktop`). Off for the static musl builds: GPUI links
 # system libraries (xcb, xkbcommon) that a static binary cannot carry.
-desktop = ["dep:gpui"]
+desktop = ["dep:gpui", "dep:resvg", "dep:ksni", "dep:tray-icon"]
 
 [dependencies]
 # TUI
@@ -109,6 +109,17 @@ open = "5"
 # Desktop app. Shaders are compiled at runtime so macOS builds do not need
 # Xcode's separately installed Metal toolchain.
 gpui = { version = "0.2.2", optional = true, features = ["runtime_shaders"] }
+# Draws the app icon for the tray and the macOS bundle; the version GPUI uses
+resvg = { version = "0.45", optional = true, default-features = false }
+
+# Tray icon. `async-io` rather than ksni's default `tokio`: the feature would
+# switch the zbus GPUI shares to tokio, and GPUI's own D-Bus calls (file
+# dialogs, the theme portal) run outside a tokio runtime.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ksni = { version = "0.3", optional = true, default-features = false, features = ["async-io", "blocking"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tray-icon = { version = "0.28", optional = true, default-features = false }
 
 [profile.release]
 lto = true
@@ -117,7 +128,7 @@ strip = true
 panic = "abort"
 opt-level = 3
 
-# gpui 0.2.2 with two changes, both for Linux, and without the examples:
+# gpui 0.2.2 with four changes, all for Linux, and without the examples:
 # - Its Wayland client unwrapped the keyboard state when a compositor sent
 #   modifiers or keys before a usable keymap (wlroots does while its seat has
 #   no keyboard), aborting the app at startup. That input is now ignored until
@@ -128,8 +139,14 @@ opt-level = 3
 #   redraw under software rendering). A Wayland window now asks for frames
 #   only while something changes, and Linux skips the re-presenting
 #   (src/window.rs, src/platform.rs, src/platform/linux/wayland/window.rs).
+# - Closing the last window ended the event loop, so an app could not live on
+#   in the tray. The app now decides, as on macOS: k3dev quits from
+#   `on_window_closed` (src/platform/linux/{wayland,x11}/client.rs).
+# - A window can be activated with a token that a launcher or panel handed
+#   over; Wayland compositors may refuse one the app got for itself
+#   (src/window.rs, src/platform.rs, src/platform/linux/wayland/window.rs).
 # Two float literals are also typed as f32 (src/taffy.rs): newer compilers
 # warn that the fallback they relied on is going away.
-# Drop the fork once a release on crates.io covers both.
+# Drop the fork once a release on crates.io covers them.
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }

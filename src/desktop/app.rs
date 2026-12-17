@@ -1,7 +1,8 @@
 //! Window state and the logic behind it.
 //!
-//! `Workspace` is the single GPUI entity for the main window. It owns a handle
-//! to the tokio runtime and pushes every piece of cluster work there (see
+//! `Workspace` is the single GPUI entity for the main window, and outlives it:
+//! closing the window leaves the workspace running in the tray, and the next
+//! window shows it again. It owns a handle to the tokio runtime and pushes every piece of cluster work there (see
 //! `backend`); results come back through `run_bg`, which applies them on the
 //! UI thread and re-renders.
 
@@ -12,8 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, FocusHandle, KeyDownEvent, PathPromptOptions, SharedString,
-    UniformListScrollHandle, Window,
+    ClipboardItem, Context, EventEmitter, FocusHandle, KeyDownEvent, PathPromptOptions,
+    SharedString, UniformListScrollHandle, Window,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -40,7 +41,9 @@ use crate::desktop::backend::{
 };
 use crate::desktop::recordings::RecordingsState;
 use crate::desktop::service_map::Traffic;
+use crate::desktop::tray::TrayState;
 use crate::desktop::ui::traffic::SharedPlan;
+use crate::desktop::ui::{status_label, theme};
 use crate::recording::store;
 
 /// Seconds between refresh ticks; the slower refreshes run every N ticks.
@@ -158,6 +161,11 @@ struct InFlight {
     ingress: bool,
 }
 
+/// An operation failed while no window was open to show it
+pub struct NeedsWindow;
+
+impl EventEmitter<NeedsWindow> for Workspace {}
+
 pub struct Workspace {
     rt: Handle,
     refresh: RefreshConfig,
@@ -167,6 +175,8 @@ pub struct Workspace {
     in_flight: InFlight,
     pub focus: FocusHandle,
     pub title_dirty: bool,
+    /// A window shows this workspace; otherwise it is only in the tray
+    on_screen: bool,
 
     // Cluster
     pub config_path: Option<PathBuf>,
@@ -253,23 +263,16 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(
-        rt: Handle,
-        loaded: LoadedConfig,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let focus = cx.focus_handle();
-        window.focus(&focus);
-
+    pub fn new(rt: Handle, loaded: LoadedConfig, cx: &mut Context<Self>) -> Self {
         let mut this = Self {
             rt,
             refresh: RefreshConfig::default(),
             generation: 0,
             ticks: 0,
             in_flight: InFlight::default(),
-            focus,
+            focus: cx.focus_handle(),
             title_dirty: true,
+            on_screen: false,
             config_path: None,
             cluster: Arc::clone(&loaded.cluster),
             status: None,
@@ -325,14 +328,54 @@ impl Workspace {
             notice: None,
             notice_seq: 0,
         };
+        this.apply_config(loaded);
+        Self::start_ticker(cx);
+        this
+    }
+
+    /// `window` is about to show this workspace.
+    pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        self.title_dirty = true;
+        self.on_screen = true;
         // Software rendering repaints the whole window on the CPU, so the
         // flow animation alone would keep several cores busy: it starts
         // paused there
-        this.traffic.animate = !window.gpu_specs().is_some_and(|g| g.is_software_emulated);
-        this.apply_config(loaded);
-        this.refresh_all(cx);
-        Self::start_ticker(cx);
-        this
+        if window.gpu_specs().is_some_and(|g| g.is_software_emulated) {
+            self.traffic.animate = false;
+        }
+        self.refresh_all(cx);
+        self.sync_traffic(cx);
+    }
+
+    /// The window was closed, and the workspace stays in the tray: what only
+    /// a window shows stops being sampled, and half-answered dialogs go.
+    pub fn detach(&mut self, cx: &mut Context<Self>) {
+        self.on_screen = false;
+        self.switcher = None;
+        self.confirm = None;
+        self.input = None;
+        self.sync_stats(cx);
+        self.sync_traffic(cx);
+    }
+
+    pub fn tray_state(&self) -> TrayState {
+        let (label, color) = match &self.op {
+            Some(op) => (format!("{}…", op.title), theme::yellow()),
+            None => {
+                let (label, color) = status_label(self.status);
+                (label.to_string(), color)
+            }
+        };
+        TrayState {
+            cluster: self.cluster_name().to_string(),
+            status: label,
+            color: u32::from(color) >> 8,
+            running: self.is_running(),
+            can_start: self.allows(ClusterAction::Start),
+            can_stop: self.allows(ClusterAction::Stop),
+            can_restart: self.allows(ClusterAction::Restart),
+        }
     }
 
     pub fn cluster_name(&self) -> &str {
@@ -385,6 +428,10 @@ impl Workspace {
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
         self.refresh_status(cx);
+        // The tray shows the status alone
+        if !self.on_screen {
+            return;
+        }
         if self.is_running() {
             self.watch_pods(cx);
             self.watch_commands(cx);
@@ -792,7 +839,7 @@ impl Workspace {
     /// Stream pod stats exactly while the pods table is on screen and the
     /// cluster is up.
     fn sync_stats(&mut self, cx: &mut Context<Self>) {
-        if self.view != View::Pods || !self.is_running() {
+        if !self.on_screen || self.view != View::Pods || !self.is_running() {
             self.stop_stats_watch();
         } else if self.stats_by_exec {
             self.refresh_stats(cx);
@@ -1168,6 +1215,24 @@ impl Workspace {
 
     // ── Cluster operations ────────────────────────────────────────────────
 
+    /// Whether `action` applies to the cluster as it is now; the header's
+    /// buttons and the tray menu offer it only then.
+    pub fn allows(&self, action: ClusterAction) -> bool {
+        use ClusterStatus::*;
+        let Some(status) = self.status.filter(|_| self.op.is_none()) else {
+            return false;
+        };
+        match action {
+            ClusterAction::Start => matches!(status, Stopped | NotCreated | Paused | Unknown),
+            ClusterAction::Stop => matches!(status, Running | Starting | Paused),
+            ClusterAction::Restart => status == Running,
+            ClusterAction::Destroy { .. } => {
+                matches!(status, Running | Stopped | Paused | Starting | Unknown)
+            }
+            _ => true,
+        }
+    }
+
     /// Entry point for lifecycle buttons; destructive actions confirm first.
     pub fn request_action(&mut self, action: ClusterAction, cx: &mut Context<Self>) {
         match action {
@@ -1332,6 +1397,9 @@ impl Workspace {
         self.notify_user(line, kind, cx);
         self.refresh_status(cx);
         self.refresh_ingress(cx);
+        if kind == OutputType::Error && !self.on_screen {
+            cx.emit(NeedsWindow);
+        }
         cx.notify();
     }
 
@@ -1604,7 +1672,7 @@ impl Workspace {
     /// Run the flow stream exactly while the service map is on screen and
     /// the cluster is up.
     fn sync_traffic(&mut self, cx: &mut Context<Self>) {
-        let wanted = self.view == View::Traffic && self.is_running();
+        let wanted = self.on_screen && self.view == View::Traffic && self.is_running();
         match (wanted, self.traffic.cancel.is_some()) {
             (true, false) => self.start_traffic(cx),
             (false, true) => self.traffic.stop(),
