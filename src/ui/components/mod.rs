@@ -27,6 +27,9 @@ pub use input_form::{FieldKind, InputField};
 pub use menu::{ActivePortForward, InfoBlockView, Menu};
 pub use output::{Output, OutputLine, OutputType};
 pub use output_popup::OutputPopup;
+// Read by the desktop app's Output view, which the binary links from the library
+#[allow(unused_imports)]
+pub use output_popup::TtyLine;
 pub use pod_detail_panel::{DetailTab, PodDetailPanel};
 pub use pod_stats::{ContainerPullInfo, PodStat, PodState, PodStats};
 pub use recordings::{RecordingsAction, RecordingsView};

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    ClipboardItem, Context, EventEmitter, FocusHandle, KeyDownEvent, PathPromptOptions,
+    ClipboardItem, Context, EventEmitter, FocusHandle, KeyDownEvent, Keystroke, PathPromptOptions,
     SharedString, UniformListScrollHandle, Window,
 };
 use tokio::runtime::Handle;
@@ -34,7 +34,7 @@ use crate::config::{
 };
 use crate::k8s::K8sClient;
 use crate::traffic::{self, SourceStatus};
-use crate::ui::components::{ClusterAction, InputForm, OutputLine, OutputType};
+use crate::ui::components::{ClusterAction, InputForm, OutputLine, OutputType, TtyLine};
 
 use crate::desktop::backend::{
     self, DetailKind, DiagnosticsKind, HostsOutcome, LoadedConfig, OpOutcome, PodRow, PodsUpdate,
@@ -245,6 +245,17 @@ pub struct Workspace {
     /// Scroll the output to its last line on the next render
     pub output_follow: bool,
     pub op: Option<RunningOp>,
+    /// Bumped per operation; output from an older one stays out of the view
+    op_seq: u64,
+    /// Bytes for the terminal of the command running now (a hook, a host
+    /// command), while it holds one: typed into the Output view's terminal
+    /// row, so it can be answered when it prompts for an OTP or a password
+    tty_input: Option<mpsc::Sender<Vec<u8>>>,
+    /// What that command wrote to its terminal; its unended line is the prompt
+    pub tty_line: TtyLine,
+    pub tty_focus: FocusHandle,
+    /// Move focus to the terminal row on the next render
+    pub focus_tty: bool,
     pub confirm: Option<Confirm>,
     pub diagnostics: Option<DiagnosticsReport>,
     pub diagnostics_kind: DiagnosticsKind,
@@ -315,6 +326,11 @@ impl Workspace {
             output_scroll: UniformListScrollHandle::new(),
             output_follow: false,
             op: None,
+            op_seq: 0,
+            tty_input: None,
+            tty_line: TtyLine::default(),
+            tty_focus: cx.focus_handle(),
+            focus_tty: false,
             confirm: None,
             diagnostics: None,
             diagnostics_kind: DiagnosticsKind::Full,
@@ -330,12 +346,15 @@ impl Workspace {
         };
         this.apply_config(loaded);
         Self::start_ticker(cx);
+        Self::route_child_terminals(cx);
         this
     }
 
     /// `window` is about to show this workspace.
     pub fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        // Shown again for a command that is waiting on its terminal
+        self.focus_tty = self.tty_open();
         self.title_dirty = true;
         self.on_screen = true;
         // Software rendering repaints the whole window on the CPU, so the
@@ -1327,10 +1346,12 @@ impl Workspace {
         self.output_wrapped = None;
         self.output_title = title.clone();
         self.op = Some(RunningOp { title, cancel });
+        self.op_seq += 1;
         self.view = View::Output;
         cx.notify();
 
         let generation = self.generation;
+        let seq = self.op_seq;
         cx.spawn(async move |this, cx| {
             let outcome = loop {
                 tokio::select! {
@@ -1364,6 +1385,24 @@ impl Workspace {
                     this.finish_op(outcome, cx);
                 }
             });
+            // What the operation left running reports on, as in the TUI: a
+            // start's deploy hooks run on after the cluster is up, and may
+            // prompt for input. A newer operation's output is not mixed in.
+            while let Some(line) = rx.recv().await {
+                let mut batch = vec![line];
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let shown = this.update(cx, |this, cx| {
+                    if this.generation == generation && this.op_seq == seq {
+                        this.push_output(batch);
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() {
+                    return;
+                }
+            }
         })
         .detach();
     }
@@ -1440,6 +1479,91 @@ impl Workspace {
             .as_ref()
             .map(|(_, _, l)| l.as_slice())
             .unwrap_or(&[])
+    }
+
+    // ── Command terminal ──────────────────────────────────────────────────
+
+    /// Give the commands this app runs (hooks, host commands) a terminal that
+    /// shows in the Output view. Started from a launcher, the app has no
+    /// terminal of its own: a prompt on `/dev/tty` — an MFA code, a sudo
+    /// password — would fail, or wait unseen in whatever terminal started it.
+    fn route_child_terminals(cx: &mut Context<Self>) {
+        let (tx, mut rx) = mpsc::channel::<AppMessage>(64);
+        crate::tty::attach(tx);
+        cx.spawn(async move |this, cx| {
+            while let Some(msg) = rx.recv().await {
+                if this
+                    .update(cx, |this, cx| this.on_child_tty(msg, cx))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn on_child_tty(&mut self, msg: AppMessage, cx: &mut Context<Self>) {
+        match msg {
+            AppMessage::ChildTtyOpened { input } => {
+                self.tty_input = Some(input);
+                // Typing goes to the command whose output is on screen
+                self.focus_tty = self.view == View::Output;
+            }
+            AppMessage::ChildTtyOutput(text) => {
+                let ended = self.tty_line.push(&text);
+                self.push_output(ended.into_iter().map(OutputLine::info).collect());
+                // Text left without a newline is a prompt: it wants the user
+                if !self.tty_line.pending().is_empty() {
+                    self.view = View::Output;
+                    self.focus_tty = true;
+                    if !self.on_screen {
+                        cx.emit(NeedsWindow);
+                    }
+                }
+            }
+            AppMessage::ChildTtyClosed => self.close_tty(),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// The command's terminal is gone: what it left unended becomes output.
+    fn close_tty(&mut self) {
+        self.tty_input = None;
+        self.focus_tty = false;
+        let rest = self.tty_line.take();
+        if !rest.is_empty() {
+            self.push_output(vec![OutputLine::info(rest)]);
+        }
+    }
+
+    /// A command holds a terminal, so the terminal row takes input
+    pub fn tty_open(&self) -> bool {
+        self.tty_input.is_some()
+    }
+
+    /// A key typed into the terminal row: sent to the command as a terminal
+    /// would send it. Paste goes in whole; Up/Down and Escape arrive as
+    /// actions instead.
+    pub fn on_tty_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = &self.tty_input else {
+            return;
+        };
+        let ks = &ev.keystroke;
+        let bytes = if is_paste(ks) {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .map(String::into_bytes)
+        } else {
+            terminal_bytes(ks)
+        };
+        let Some(bytes) = bytes.filter(|b| !b.is_empty()) else {
+            return;
+        };
+        // Only fails once the command has exited
+        let _ = input.try_send(bytes);
+        cx.stop_propagation();
     }
 
     // ── Custom commands ───────────────────────────────────────────────────
@@ -2024,6 +2148,9 @@ impl Workspace {
             } else {
                 self.traffic.search.clear();
             }
+        } else if self.view == View::Output && self.tty_focus.is_focused(window) {
+            // Escape is bound, so it never reaches the command: it leaves the row
+            self.focus.focus(window);
         } else if self.view == View::Recordings && self.recordings.picking_base {
             self.recordings.picking_base = false;
         } else if self.view == View::Recordings && self.recordings.comparison.is_some() {
@@ -2043,6 +2170,56 @@ impl Workspace {
         }
         cx.notify();
     }
+}
+
+/// Ctrl/Cmd+V, and Shift+Insert: paste, as in a terminal app
+fn is_paste(ks: &Keystroke) -> bool {
+    let m = &ks.modifiers;
+    (ks.key == "v" && (m.control || m.platform)) || (ks.key == "insert" && m.shift)
+}
+
+/// The bytes a terminal sends for a key press. None for keys a terminal
+/// would not pass on, such as Cmd shortcuts.
+fn terminal_bytes(ks: &Keystroke) -> Option<Vec<u8>> {
+    let m = &ks.modifiers;
+    if m.platform {
+        return None;
+    }
+    if m.control {
+        // Ctrl+letter is its control code: Ctrl+C interrupts, Ctrl+D ends
+        // the input, Ctrl+U clears the line
+        let mut chars = ks.key.chars();
+        return match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => {
+                Some(vec![c.to_ascii_lowercase() as u8 & 0x1f])
+            }
+            _ => None,
+        };
+    }
+    let named: &[u8] = match ks.key.as_str() {
+        "enter" => b"\r",
+        "backspace" => b"\x7f",
+        "tab" if m.shift => b"\x1b[Z",
+        "tab" => b"\t",
+        "escape" => b"\x1b",
+        "up" => b"\x1b[A",
+        "down" => b"\x1b[B",
+        "right" => b"\x1b[C",
+        "left" => b"\x1b[D",
+        "home" => b"\x1b[H",
+        "end" => b"\x1b[F",
+        "delete" => b"\x1b[3~",
+        "pageup" => b"\x1b[5~",
+        "pagedown" => b"\x1b[6~",
+        _ => {
+            return ks
+                .key_char
+                .as_deref()
+                .filter(|text| !text.chars().any(char::is_control))
+                .map(|text| text.as_bytes().to_vec());
+        }
+    };
+    Some(named.to_vec())
 }
 
 fn to_lines(text: &str) -> Vec<SharedString> {
@@ -2083,7 +2260,59 @@ pub(super) fn shell_quote(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{shell_quote, wrap_line};
+    use super::{is_paste, shell_quote, terminal_bytes, wrap_line};
+    use gpui::{Keystroke, Modifiers};
+
+    fn key(key: &str, key_char: Option<&str>, modifiers: Modifiers) -> Keystroke {
+        Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: key_char.map(str::to_string),
+        }
+    }
+
+    fn plain(k: &str, c: Option<&str>) -> Option<Vec<u8>> {
+        terminal_bytes(&key(k, c, Modifiers::none()))
+    }
+
+    #[test]
+    fn typed_text_and_editing_keys_reach_the_terminal_as_a_terminal_sends_them() {
+        assert_eq!(plain("1", Some("1")), Some(b"1".to_vec()));
+        assert_eq!(plain("space", Some(" ")), Some(b" ".to_vec()));
+        assert_eq!(plain("a", Some("ä")), Some("ä".as_bytes().to_vec()));
+        assert_eq!(plain("enter", None), Some(b"\r".to_vec()));
+        assert_eq!(plain("backspace", None), Some(b"\x7f".to_vec()));
+        assert_eq!(plain("left", None), Some(b"\x1b[D".to_vec()));
+        // Shift reaches the terminal through the character it types
+        assert_eq!(
+            terminal_bytes(&key("a", Some("A"), Modifiers::shift())),
+            Some(b"A".to_vec())
+        );
+    }
+
+    #[test]
+    fn ctrl_letters_become_control_codes_and_app_shortcuts_are_not_sent() {
+        assert_eq!(
+            terminal_bytes(&key("c", None, Modifiers::control())),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            terminal_bytes(&key("u", None, Modifiers::control())),
+            Some(vec![0x15])
+        );
+        assert_eq!(terminal_bytes(&key("1", None, Modifiers::control())), None);
+        assert_eq!(terminal_bytes(&key("q", None, Modifiers::command())), None);
+        // A key that types nothing sends nothing
+        assert_eq!(plain("f5", None), None);
+    }
+
+    #[test]
+    fn paste_is_ctrl_v_cmd_v_or_shift_insert() {
+        assert!(is_paste(&key("v", None, Modifiers::control())));
+        assert!(is_paste(&key("v", None, Modifiers::command())));
+        assert!(is_paste(&key("insert", None, Modifiers::shift())));
+        assert!(!is_paste(&key("v", Some("v"), Modifiers::none())));
+    }
 
     #[test]
     fn wraps_long_lines_at_the_column_count() {

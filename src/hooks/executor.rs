@@ -151,6 +151,9 @@ impl HookExecutor {
         // Configure stdio for streaming output
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
+        // A cancelled operation stops the hook too, rather than leaving it
+        // waiting on a prompt nobody can answer any more
+        cmd.kill_on_drop(true);
 
         // Under the TUI, give the hook a pty so tty prompts reach the popup
         let pty = crate::tty::attach_pty(&mut cmd)?;
@@ -359,5 +362,134 @@ mod terminal_tests {
         }
 
         crate::tty::detach();
+    }
+
+    /// Ctrl+C typed into the terminal interrupts the hook, even when k3dev
+    /// runs with SIGINT ignored, as a background job of a non-interactive
+    /// shell does.
+    #[tokio::test]
+    async fn ctrl_c_in_the_terminal_interrupts_the_hook() {
+        use nix::sys::signal::{signal, SigHandler, Signal};
+
+        let _guard = crate::tty::test_guard().await;
+        let (app_tx, mut app_rx) = mpsc::channel::<AppMessage>(32);
+        crate::tty::attach(app_tx);
+
+        let hook = HookCommand {
+            name: "mfa".to_string(),
+            command: "printf 'Enter code: ' > /dev/tty; read -r code < /dev/tty".to_string(),
+            workdir: None,
+            env: HashMap::new(),
+            continue_on_error: false,
+            timeout: 10,
+        };
+        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let (out_tx, _out_rx) = mpsc::channel::<OutputLine>(32);
+        // SAFETY: SIG_IGN installs no handler; the previous disposition is
+        // restored once the hook has been spawned with SIGINT ignored
+        let previous = unsafe { signal(Signal::SIGINT, SigHandler::SigIgn) }.unwrap();
+        let run = tokio::spawn(async move { executor.execute_hook(&hook, out_tx).await });
+
+        let input = match app_rx.recv().await {
+            Some(AppMessage::ChildTtyOpened { input }) => input,
+            _ => panic!("expected the child terminal to open first"),
+        };
+        unsafe { signal(Signal::SIGINT, previous) }.unwrap();
+        assert!(matches!(
+            app_rx.recv().await,
+            Some(AppMessage::ChildTtyOutput(_))
+        ));
+        input.send(vec![0x03]).await.unwrap();
+
+        let result = timeout(Duration::from_secs(5), run).await;
+        crate::tty::detach();
+        match result {
+            Ok(Ok(Err(_))) => {}
+            Ok(Ok(Ok(()))) => panic!("the interrupted hook reported success"),
+            Ok(Err(e)) => panic!("the hook task failed: {e}"),
+            Err(_) => panic!("Ctrl+C did not interrupt the hook"),
+        }
+    }
+
+    /// A hook dropped while it waits at its prompt — the start was cancelled
+    /// there — releases the terminal, so the app stops offering it input.
+    #[tokio::test]
+    async fn a_hook_dropped_at_its_prompt_releases_the_terminal() {
+        let _guard = crate::tty::test_guard().await;
+        let (app_tx, mut app_rx) = mpsc::channel::<AppMessage>(32);
+        crate::tty::attach(app_tx);
+
+        let hook = HookCommand {
+            name: "mfa".to_string(),
+            command: "printf 'Enter code: ' > /dev/tty; read -r code < /dev/tty".to_string(),
+            workdir: None,
+            env: HashMap::new(),
+            continue_on_error: false,
+            timeout: 10,
+        };
+        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let (out_tx, _out_rx) = mpsc::channel::<OutputLine>(32);
+        let run = tokio::spawn(async move { executor.execute_hook(&hook, out_tx).await });
+
+        assert!(matches!(
+            app_rx.recv().await,
+            Some(AppMessage::ChildTtyOpened { .. })
+        ));
+        assert!(matches!(
+            app_rx.recv().await,
+            Some(AppMessage::ChildTtyOutput(_))
+        ));
+        run.abort();
+        let closed = timeout(Duration::from_secs(2), async {
+            loop {
+                match app_rx.recv().await {
+                    Some(AppMessage::ChildTtyClosed) => return true,
+                    Some(_) => continue,
+                    None => return false,
+                }
+            }
+        })
+        .await;
+        crate::tty::detach();
+
+        assert!(
+            matches!(closed, Ok(true)),
+            "the terminal stayed open after its hook was dropped"
+        );
+    }
+
+    /// Dropping a running hook — its operation was cancelled — stops it,
+    /// rather than leaving it waiting on a prompt nobody can answer any more.
+    #[tokio::test]
+    async fn a_dropped_hook_is_stopped() {
+        // No terminal attached by another test while this one runs
+        let _guard = crate::tty::test_guard().await;
+        let marker = std::env::temp_dir().join(format!("k3dev-hook-drop-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let hook = HookCommand {
+            name: "slow".to_string(),
+            command: format!("sleep 1; touch {}", marker.display()),
+            workdir: None,
+            env: HashMap::new(),
+            continue_on_error: false,
+            timeout: 10,
+        };
+        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let (out_tx, _out_rx) = mpsc::channel::<OutputLine>(32);
+
+        let cut_short = timeout(
+            Duration::from_millis(200),
+            executor.execute_hook(&hook, out_tx),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+
+        assert!(
+            cut_short.is_err(),
+            "the hook finished before it was dropped"
+        );
+        assert!(!survived, "the dropped hook kept running");
     }
 }

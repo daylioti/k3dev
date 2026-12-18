@@ -217,15 +217,20 @@ impl Workspace {
         };
         let running = self.op.is_some();
         let has_output = !self.output.is_empty();
+        let tty_open = self.tty_open();
+        let prompting = tty_open && !self.tty_line.pending().is_empty();
+
+        let state = if prompting {
+            Some("waiting for input…")
+        } else if running {
+            Some("running…")
+        } else {
+            None
+        };
 
         let toolbar = view_toolbar(title)
-            .when(running, |row| {
-                row.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::yellow())
-                        .child("running…"),
-                )
+            .when_some(state, |row, state| {
+                row.child(div().text_xs().text_color(theme::yellow()).child(state))
             })
             .child(div().flex_1())
             .when(running, |row| {
@@ -251,16 +256,30 @@ impl Workspace {
                 ),
             );
 
+        let terminal = tty_open.then(|| self.render_terminal(window, cx));
+
         if !has_output {
+            // A command that prompts before any output: only its terminal
+            let body = match terminal {
+                Some(terminal) => div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .justify_end()
+                    .child(terminal)
+                    .into_any_element(),
+                None => empty_state(
+                    "No operation output yet",
+                    "Start, stop or restart the cluster to follow its progress here.",
+                )
+                .into_any_element(),
+            };
             return div()
                 .flex()
                 .flex_col()
                 .size_full()
                 .child(toolbar)
-                .child(empty_state(
-                    "No operation output yet",
-                    "Start, stop or restart the cluster to follow its progress here.",
-                ))
+                .child(body)
                 .into_any_element();
         }
 
@@ -304,7 +323,74 @@ impl Workspace {
             .size_full()
             .child(toolbar)
             .child(list)
+            .children(terminal)
             .into_any_element()
+    }
+
+    /// The running command's terminal, below its output: its prompt, what is
+    /// typed (as the terminal echoes it), and the key that sends it.
+    fn render_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if std::mem::take(&mut self.focus_tty) {
+            window.focus(&self.tty_focus);
+        }
+        let focused = self.tty_focus.is_focused(window);
+        let line = self.tty_line.pending().to_string();
+        let paste = if cfg!(target_os = "macos") {
+            "⌘V"
+        } else {
+            "Ctrl+V"
+        };
+
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .pb_3()
+            .child(
+                div()
+                    .id("tty-input")
+                    .track_focus(&self.tty_focus)
+                    .on_key_down(cx.listener(Self::on_tty_key))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.tty_focus.focus(window);
+                        cx.notify();
+                    }))
+                    .flex()
+                    .items_start()
+                    .gap_2()
+                    .min_h(px(34.))
+                    .px_3()
+                    .py(px(7.))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if focused {
+                        theme::accent()
+                    } else {
+                        theme::border()
+                    })
+                    .bg(theme::bg())
+                    .cursor_text()
+                    .font_family(theme::mono(cx))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .child(div().flex_none().text_color(theme::accent()).child("›"))
+                    .child(div().flex_1().min_w_0().map(|d| {
+                        if line.is_empty() && !focused {
+                            d.text_color(theme::text_faint())
+                                .child("Click here to answer the running command")
+                        } else {
+                            let cursor = if focused { "▌" } else { "" };
+                            d.text_color(theme::yellow())
+                                .child(format!("{}{}", line, cursor))
+                        }
+                    })),
+            )
+            .child(div().text_xs().text_color(theme::text_faint()).child(format!(
+                "Enter sends · {} pastes · Ctrl+C interrupts · a password prompt does not show what you type",
+                paste
+            )))
     }
 
     pub(super) fn render_diagnostics(&mut self, cx: &mut Context<Self>) -> AnyElement {
