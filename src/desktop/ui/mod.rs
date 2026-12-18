@@ -90,6 +90,12 @@ impl Render for Workspace {
             window.set_window_title(&format!("k3dev — {}", self.cluster_name()));
             self.title_dirty = false;
         }
+        // The terminal row is gone (its command ended, or another view is
+        // open): keys go back to the window, where its shortcuts are bound
+        let shows_tty = self.view == View::Output && self.tty_open();
+        if !shows_tty && self.tty_focus.is_focused(window) {
+            window.focus(&self.focus);
+        }
 
         let content: AnyElement = match self.view {
             View::Pods => self.render_pods(window, cx),

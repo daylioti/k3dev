@@ -100,6 +100,7 @@ mod unix {
         reader: JoinHandle<()>,
         writer: JoinHandle<()>,
         tx: mpsc::Sender<AppMessage>,
+        finished: bool,
     }
 
     impl ChildPty {
@@ -152,6 +153,15 @@ mod unix {
                     {
                         return Err(std::io::Error::last_os_error());
                     }
+                    // Ctrl+C and Ctrl+\ typed into the pty must reach the
+                    // child, as in a terminal, even when k3dev itself ignores
+                    // them: a non-interactive shell starts its background
+                    // jobs that way, and a launcher may start the app so.
+                    for sig in [nix::libc::SIGINT, nix::libc::SIGQUIT] {
+                        if nix::libc::signal(sig, nix::libc::SIG_DFL) == nix::libc::SIG_ERR {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
                     Ok(())
                 });
             }
@@ -170,6 +180,7 @@ mod unix {
                 reader,
                 writer,
                 tx: self.tx,
+                finished: false,
             }
         }
     }
@@ -180,10 +191,25 @@ mod unix {
         /// The reader is given a moment rather than awaited to the end: a
         /// command may leave a background process holding the slave open,
         /// which would otherwise keep the terminal attached forever.
-        pub async fn finish(self) {
-            let _ = timeout(Duration::from_millis(200), self.reader).await;
+        pub async fn finish(mut self) {
+            let _ = timeout(Duration::from_millis(200), &mut self.reader).await;
             self.writer.abort();
             let _ = self.tx.send(AppMessage::ChildTtyClosed).await;
+            self.finished = true;
+        }
+    }
+
+    impl Drop for ChildPtyIo {
+        /// Dropped unfinished, the command's operation was cancelled: the pty
+        /// is closed, so whatever still waits on it gets an error instead of
+        /// input, and the app stops offering input to a command that is gone.
+        fn drop(&mut self) {
+            if self.finished {
+                return;
+            }
+            self.reader.abort();
+            self.writer.abort();
+            let _ = self.tx.try_send(AppMessage::ChildTtyClosed);
         }
     }
 

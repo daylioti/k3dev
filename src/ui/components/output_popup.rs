@@ -22,10 +22,8 @@ pub struct OutputPopup {
     styles: Styles,
     /// A hook holds a pty: keys go to it and its pending line is shown
     interactive: bool,
-    /// Text a child wrote to its tty that is not yet newline-terminated
-    tty_line: String,
-    /// Parser state, kept across reads so a split sequence is still stripped
-    ansi: AnsiState,
+    /// What a child wrote to its tty
+    tty: TtyLine,
 }
 
 impl OutputPopup {
@@ -40,8 +38,7 @@ impl OutputPopup {
             scroll_position: 0,
             styles: Styles::from_theme(theme),
             interactive: false,
-            tty_line: String::new(),
-            ansi: AnsiState::default(),
+            tty: TtyLine::default(),
         }
     }
 
@@ -52,15 +49,14 @@ impl OutputPopup {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.scroll_position = 0;
-        self.tty_line.clear();
-        self.ansi = AnsiState::default();
+        self.tty.clear();
     }
 
     /// Whether a hook is currently attached to the popup through a pty.
     /// Leaving interactive mode commits whatever the hook left unterminated.
     pub fn set_interactive(&mut self, interactive: bool) {
         self.interactive = interactive;
-        if !interactive && !self.tty_line.is_empty() {
+        if !interactive && !self.tty.pending().is_empty() {
             self.commit_tty_line();
         }
     }
@@ -68,22 +64,14 @@ impl OutputPopup {
     /// Append raw tty output from a child. Complete lines become output
     /// lines; the trailing partial line (typically a prompt) stays pending.
     pub fn push_tty(&mut self, text: &str) {
-        for c in text.chars() {
-            match self.ansi.feed(c) {
-                Visible::Nothing => {}
-                Visible::Newline => self.commit_tty_line(),
-                Visible::Tab => self.tty_line.push_str(TAB),
-                Visible::Backspace => {
-                    self.tty_line.pop();
-                }
-                Visible::Char(c) => self.tty_line.push(c),
-            }
+        for line in self.tty.push(text) {
+            self.lines.push(OutputLine::info(line));
         }
         self.scroll_to_bottom();
     }
 
     fn commit_tty_line(&mut self) {
-        let content = std::mem::take(&mut self.tty_line);
+        let content = self.tty.take();
         self.lines.push(OutputLine::info(content));
     }
 
@@ -93,7 +81,7 @@ impl OutputPopup {
     }
 
     fn shows_tty_line(&self) -> bool {
-        self.interactive || !self.tty_line.is_empty()
+        self.interactive || !self.tty.pending().is_empty()
     }
 
     pub fn add_line(&mut self, mut line: OutputLine) {
@@ -204,7 +192,7 @@ impl OutputPopup {
         if self.shows_tty_line() && end == total {
             text_lines.push(Line::from(vec![
                 Span::styled("         > ", self.styles.muted_text),
-                Span::styled(&self.tty_line, self.styles.warning_text),
+                Span::styled(self.tty.pending(), self.styles.warning_text),
                 Span::styled("▌", self.styles.warning_text),
             ]));
         }
@@ -241,6 +229,48 @@ impl OutputPopup {
 /// A tab is shown as spaces: the real thing would be expanded by the terminal
 /// itself, moving text past the popup border.
 const TAB: &str = "    ";
+
+/// What a child writes to its tty, as lines: those a newline has ended, and
+/// the one it is still writing — typically a prompt waiting for an answer.
+#[derive(Debug, Default)]
+pub struct TtyLine {
+    pending: String,
+    /// Parser state, kept across reads so a split sequence is still stripped
+    ansi: AnsiState,
+}
+
+impl TtyLine {
+    /// Feed raw tty output; returns the lines it ended.
+    pub fn push(&mut self, text: &str) -> Vec<String> {
+        let mut ended = Vec::new();
+        for c in text.chars() {
+            match self.ansi.feed(c) {
+                Visible::Nothing => {}
+                Visible::Newline => ended.push(std::mem::take(&mut self.pending)),
+                Visible::Tab => self.pending.push_str(TAB),
+                Visible::Backspace => {
+                    self.pending.pop();
+                }
+                Visible::Char(c) => self.pending.push(c),
+            }
+        }
+        ended
+    }
+
+    /// The line no newline has ended yet
+    pub fn pending(&self) -> &str {
+        &self.pending
+    }
+
+    /// End the pending line, as a newline would.
+    pub fn take(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
 
 /// Strip terminal control sequences from a complete line of program output.
 fn sanitize(text: &str) -> String {
@@ -359,7 +389,7 @@ mod tty_tests {
     fn prompt_without_newline_stays_on_the_pending_line() {
         let mut popup = OutputPopup::new();
         popup.push_tty("Enter MFA code: ");
-        assert_eq!(popup.tty_line, "Enter MFA code: ");
+        assert_eq!(popup.tty.pending(), "Enter MFA code: ");
         assert!(contents(&popup).is_empty());
     }
 
@@ -369,14 +399,24 @@ mod tty_tests {
         popup.push_tty("Enter MFA code: ");
         popup.push_tty("\r\nLogged in\r\n");
         assert_eq!(contents(&popup), vec!["Enter MFA code: ", "Logged in"]);
-        assert_eq!(popup.tty_line, "");
+        assert_eq!(popup.tty.pending(), "");
     }
 
     #[test]
     fn backspace_and_escape_sequences_do_not_reach_the_line() {
         let mut popup = OutputPopup::new();
         popup.push_tty("abc\x08\x1b[31md\x1b[0m\x07");
-        assert_eq!(popup.tty_line, "abd");
+        assert_eq!(popup.tty.pending(), "abd");
+    }
+
+    #[test]
+    fn a_tty_line_hands_back_the_lines_it_ended_and_keeps_the_prompt() {
+        let mut tty = TtyLine::default();
+        assert_eq!(tty.push("Password: "), Vec::<String>::new());
+        assert_eq!(tty.pending(), "Password: ");
+        assert_eq!(tty.push("\r\nok\r\nCode: 12"), vec!["Password: ", "ok"]);
+        assert_eq!(tty.take(), "Code: 12");
+        assert_eq!(tty.pending(), "");
     }
 
     #[test]
@@ -386,7 +426,7 @@ mod tty_tests {
         popup.push_tty("partial");
         popup.set_interactive(false);
         assert_eq!(contents(&popup), vec!["partial"]);
-        assert_eq!(popup.tty_line, "");
+        assert_eq!(popup.tty.pending(), "");
     }
 }
 
@@ -451,21 +491,21 @@ mod sanitize_tests {
         let mut popup = OutputPopup::new();
         popup.push_tty("code: \x1b[1");
         popup.push_tty("31mred");
-        assert_eq!(popup.tty_line, "code: red");
+        assert_eq!(popup.tty.pending(), "code: red");
     }
 
     #[test]
     fn operating_system_commands_do_not_leak_their_payload() {
         let mut popup = OutputPopup::new();
         popup.push_tty("\x1b]0;window title\x07done");
-        assert_eq!(popup.tty_line, "done");
+        assert_eq!(popup.tty.pending(), "done");
     }
 
     #[test]
     fn a_charset_selector_does_not_swallow_the_text_after_it() {
         let mut popup = OutputPopup::new();
         popup.push_tty("\x1b(Bplain");
-        assert_eq!(popup.tty_line, "plain");
+        assert_eq!(popup.tty.pending(), "plain");
     }
 
     #[test]

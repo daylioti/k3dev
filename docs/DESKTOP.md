@@ -44,7 +44,8 @@ On Linux a click on the icon opens the window straight away.
 
 Closing the window leaves k3dev in the tray, and an operation that is running
 carries on. The window comes back as it was: from the tray, or by starting
-k3dev again. If an operation fails meanwhile, it opens by itself to show why.
+k3dev again. If an operation fails meanwhile, or a command asks for input, it
+opens by itself.
 *Quit k3dev* in the menu or `Ctrl/Cmd+Q` ends the app.
 
 Starting k3dev again with the same config file brings up the window that is
@@ -56,10 +57,13 @@ Plasma, Waybar, most other panels, or GNOME with the
 which Ubuntu includes. Without one there is no icon, and closing the window
 quits.
 
-Hook commands run as they do for the headless CLI: a prompt (`sudo`, an SSO
-login) goes to the terminal the app was launched from, if any. Updating
-`/etc/hosts` uses the desktop's own elevation prompt instead (polkit `pkexec`
-on Linux, the administrator dialog on macOS).
+Hooks and host commands get a terminal of their own, shown in the Output
+view. When one asks for input on it (an MFA code, a `sudo` or registry
+password, an SSO login), its prompt appears in a row under the output: type
+the answer there and press `Enter`. As in a terminal, a password prompt does
+not show what is typed. Updating `/etc/hosts` uses the desktop's own
+elevation prompt instead (polkit `pkexec` on Linux, the administrator dialog
+on macOS).
 
 ## What it covers
 
@@ -111,6 +115,11 @@ In a command's input dialog, `Tab` / `Shift+Tab` move between fields, `↑` /
 `↓` move within a select or multi-select (between fields otherwise), `Space`
 toggles a multi-select option, `Enter` runs the command and `Esc` cancels.
 Options can also be clicked.
+
+While a command asks for input, its row under the Output view takes the
+keys: `Enter` sends the answer, `Ctrl/Cmd+V` or `Shift+Insert` pastes,
+`Ctrl+C` interrupts the command, and `Esc` leaves the row (click it to go
+back).
 
 ## Which binaries include it
 
