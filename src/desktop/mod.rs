@@ -11,6 +11,7 @@ mod instance;
 mod launcher;
 mod recordings;
 mod service_map;
+mod shell_env;
 mod tray;
 mod ui;
 
@@ -63,6 +64,14 @@ pub fn run(runtime: tokio::runtime::Handle, config: Option<&Path>) -> Result<()>
          Run `k3dev` without arguments for the terminal UI."
     );
 
+    // A launcher (app menu, Dock, autostart) hands over the session's
+    // environment, without what the shell rc files export; hooks and commands
+    // expect it as under the TUI. From a terminal it is already there.
+    let shell_env = if std::io::stdin().is_terminal() {
+        Ok(())
+    } else {
+        shell_env::import()
+    };
     // GUI launches (app launcher, Dock) start with a minimal PATH; the cluster
     // code shells out to docker/kubectl, so add the usual install locations.
     extend_path();
@@ -117,6 +126,10 @@ pub fn run(runtime: tokio::runtime::Handle, config: Option<&Path>) -> Result<()>
         }]);
 
         let workspace = cx.new(|cx| Workspace::new(runtime, loaded, cx));
+        // Only now: the workspace sets up logging
+        if let Err(e) = shell_env {
+            tracing::warn!("Hooks and commands may miss shell variables: {:#}", e);
+        }
         let _ = workspace_slot.set(workspace.clone());
         if let Err(e) = open_window(&workspace, cx) {
             eprintln!("Failed to open window: {:#}", e);
