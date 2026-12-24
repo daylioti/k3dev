@@ -203,7 +203,7 @@ pub struct App {
     // Cancellation
     cancel_token: Option<CancellationToken>,
 
-    // Flow stream feeding the service map, while the map is open
+    // Traffic stream feeding the service map, while the map is open
     service_map_cancel: Option<CancellationToken>,
     // Bumped per stream, so updates from a closed one are dropped
     service_map_generation: u64,

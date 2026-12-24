@@ -77,7 +77,7 @@ on macOS).
 - Ingress: hosts and paths with health dots, open in browser, warning and a
   fix button when hosts are missing from `/etc/hosts`
 - Service map: workloads as cards in one box per namespace, curves between
-  the pairs that talk (labelled with connections per second and median
+  the pairs that talk (labelled with requests per second and median
   response time) and dots running along the busy ones; pan, zoom (with a
   minimap), drag cards and boxes, collapse or hide namespaces, find a
   workload; a side panel with throughput, response and connect time

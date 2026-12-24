@@ -1,6 +1,7 @@
 name: Build k3s images
 
-# Builds custom multi-arch k3s images (rancher/k3s + socat + k3dev-agent + k3dev-criproxy baked in)
+# Builds custom multi-arch k3s images (rancher/k3s + socat + k3dev-agent + k3dev-criproxy + k3dev-net baked in,
+# plus the base snapshot new clusters start from, see docker/base-snapshot)
 # and pushes them to GitHub Container Registry (ghcr.io).
 #
 # Versions are auto-discovered: the latest patch of the newest 4 k3s minor lines
@@ -35,7 +36,9 @@ on:
   push:
     branches: [main, master]
     paths:
-      - docker/k3dev-k3s.Dockerfile
+      - docker/**
+      # The base snapshot has Traefik installed with the values set here
+      - src/cluster/traefik.rs
       - .github/workflows/build-k3s-images.yml
 
 env:
@@ -63,7 +66,12 @@ jobs:
             IFS=',' read -ra parts <<< "${OVERRIDE}"
             for p in "${parts[@]}"; do
               p="$(echo "$p" | xargs)"   # trim whitespace
-              [[ -n "$p" ]] && versions+=("$p")
+              [[ -n "$p" ]] || continue
+              if [[ ! "$p" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-k3s[0-9]+$ ]]; then
+                echo "::error::Not a k3s image version (expected e.g. v1.35.2-k3s1)"
+                exit 1
+              fi
+              versions+=("$p")
             done
           else
             # Stable k3s release tags look like v1.35.2+k3s1 (rc/alpha excluded by regex).
@@ -113,10 +121,9 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Install Rust + musl targets
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100"
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+        run: |
+          rustup toolchain install 1.100 --profile minimal --no-self-update --target x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          rustup default 1.100
 
       - name: Install cross
         run: cargo install cross --git https://github.com/cross-rs/cross
@@ -128,7 +135,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p helpers
-          for crate in agent criproxy; do
+          for crate in agent criproxy net; do
             bin="k3dev-${crate}"
             cross build --release --target x86_64-unknown-linux-musl  --manifest-path "${crate}/Cargo.toml"
             cross build --release --target aarch64-unknown-linux-musl --manifest-path "${crate}/Cargo.toml"
@@ -176,6 +183,7 @@ jobs:
           ls -lh helpers
           for f in k3dev-agent-amd64 k3dev-agent-arm64 \
                    k3dev-criproxy-amd64 k3dev-criproxy-arm64 \
+                   k3dev-net-amd64 k3dev-net-arm64 \
                    socat-amd64 socat-arm64; do
             file "helpers/$f" | grep -q ELF || { echo "::error::helpers/$f is not an ELF binary"; exit 1; }
           done
@@ -186,9 +194,55 @@ jobs:
           name: helpers
           path: helpers/
 
+  # Creates the clusters the base snapshots are made from and tested with
+  k3dev:
+    name: Build k3dev
+    needs: helpers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # The runner's own rustup: this binary runs in the job that can push images
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100 --profile minimal --no-self-update
+          rustup default 1.100
+
+      - name: Download helpers artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: helpers
+          path: helpers
+
+      # Newer than their sources, so build.rs leaves them alone
+      - name: Embed the helper binaries
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          for bin in socat k3dev-agent k3dev-criproxy k3dev-net; do
+            install -m 0755 "helpers/${bin}-amd64" "assets/${bin}-x86_64"
+            install -m 0755 "helpers/${bin}-arm64" "assets/${bin}-aarch64"
+          done
+
+      - name: Build k3dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libssl-dev
+          cargo build --release --no-default-features
+
+      - name: Upload k3dev artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: k3dev
+          path: target/release/k3dev
+          retention-days: 1
+
   build-push:
     name: Build & push ${{ matrix.version }}
-    needs: [discover, helpers]
+    needs: [discover, helpers, k3dev]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -207,6 +261,30 @@ jobs:
           name: helpers
           path: helpers
 
+      - name: Download k3dev artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: k3dev
+          path: bin
+
+      # k3dev needs it. Before Buildx, whose builder a restart would stop.
+      - name: Switch Docker to the cgroupfs driver
+        run: |
+          set -euo pipefail
+          config=/etc/docker/daemon.json
+          current="$(sudo cat "$config" 2>/dev/null || echo '{}')"
+          jq '."exec-opts" = ["native.cgroupdriver=cgroupfs"]' <<< "$current" | sudo tee "$config"
+          sudo systemctl restart docker
+          docker info --format '{{.CgroupDriver}}' | grep -x cgroupfs
+
+      # One for both architectures: it holds no binaries
+      - name: Build the base snapshot
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          chmod +x bin/k3dev
+          docker/base-snapshot/build.sh bin/k3dev "$VERSION" helpers/base
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
@@ -222,13 +300,33 @@ jobs:
 
       - name: Compute tags
         id: tags
+        env:
+          VERSION: ${{ matrix.version }}
+          NEWEST: ${{ needs.discover.outputs.newest }}
         run: |
           set -euo pipefail
-          tags="${IMAGE}:${{ matrix.version }}"
-          if [[ "${{ matrix.version }}" == "${{ needs.discover.outputs.newest }}" ]]; then
+          tags="${IMAGE}:${VERSION}"
+          if [[ "$VERSION" == "$NEWEST" ]]; then
             tags="${tags},${IMAGE}:latest"
           fi
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the image to test
+        uses: docker/build-push-action@v7
+        with:
+          context: helpers
+          file: docker/k3dev-k3s.Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            K3S_VERSION=${{ matrix.version }}
+          tags: localhost/k3dev-k3s:${{ matrix.version }}
+          load: true
+          provenance: false
+
+      - name: Test the base snapshot
+        env:
+          VERSION: ${{ matrix.version }}
+        run: docker/base-snapshot/test.sh bin/k3dev localhost/k3dev-k3s "$VERSION"
 
       # Append-only: each tag here is a unique, immutable k3s version (plus the
       # moving `:latest`). This step never overwrites or removes prior versions.

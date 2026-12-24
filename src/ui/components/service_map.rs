@@ -14,8 +14,8 @@ use ratatui::{
 };
 
 use crate::traffic::{
-    format_bytes, format_duration, format_per_sec, format_rate, BytesState, EdgeHealth, Latency,
-    Layout, MapEdge, MapNode, NodeKind, ServiceMap, SourceStatus, Update,
+    format_bytes, format_duration, format_per_sec, format_rate, EdgeHealth, Latency, Layout,
+    MapEdge, MapNode, NodeKind, ServiceMap, SourceStatus, Update,
 };
 use crate::ui::styles::Styles;
 use crate::ui::theme::Theme;
@@ -155,13 +155,10 @@ impl ServiceMapView {
         frame.render_widget(Clear, area);
 
         let status = match &self.status {
-            SourceStatus::Streaming => {
-                let mut s = format!(" {} flows ", self.map.flows);
-                if self.map.bytes == BytesState::NotCounted {
-                    s.push_str("· bytes not counted ");
-                }
-                Span::styled(s, self.styles.success_text)
-            }
+            SourceStatus::Streaming => Span::styled(
+                format!(" {} requests ", self.map.requests),
+                self.styles.success_text,
+            ),
             SourceStatus::Error(_) => Span::styled(" reconnecting… ", self.styles.error_text),
             _ => Span::styled(" connecting… ", self.styles.warning_text),
         };
@@ -174,7 +171,7 @@ impl ServiceMapView {
             .borders(Borders::ALL)
             .border_type(BorderType::Double)
             .border_style(self.styles.border_focused)
-            .title(" Service map · Cilium/Hubble ")
+            .title(" Service map ")
             .title_bottom(
                 Line::from(vec![
                     Span::styled(" Esc close ", self.styles.muted_text),
@@ -209,22 +206,18 @@ impl ServiceMapView {
     fn render_empty(&self, frame: &mut Frame, area: Rect) {
         let (text, style) = match &self.status {
             SourceStatus::Connecting => (
-                "Connecting to the Cilium agent…".to_string(),
+                "Starting the traffic watcher…".to_string(),
                 self.styles.muted_text,
             ),
-            SourceStatus::WaitingForAgent => (
-                "Waiting for the Cilium agent to start…".to_string(),
-                self.styles.muted_text,
-            ),
-            SourceStatus::NoCilium => (
-                "This cluster has no Cilium agent, so nothing records its flows.\n\
-                 Clusters created by older k3dev versions run flannel: delete the cluster \
-                 and start it again to get the service map."
+            SourceStatus::OtherNetwork => (
+                "This cluster runs the pod network of an older k3dev version, \
+                 which the service map can't read.\n\
+                 Delete the cluster and start it again to get the map."
                     .to_string(),
                 self.styles.warning_text,
             ),
             SourceStatus::Error(e) => (
-                format!("Lost the flow stream, retrying: {}", e),
+                format!("Lost the traffic watcher, retrying: {}", e),
                 self.styles.error_text,
             ),
             SourceStatus::Streaming if self.full.edges.is_empty() => (
@@ -426,7 +419,7 @@ impl ServiceMapView {
             "FROM",
             "TO",
             "VIA",
-            "CONN/S",
+            "REQ/S",
             "THROUGHPUT",
             "RESPONSE p50/p95",
             "CONNECT",
@@ -445,11 +438,6 @@ impl ServiceMapView {
                 } else {
                     self.styles.normal_text
                 };
-                let throughput = match (e.bytes_rate, self.map.bytes) {
-                    (Some(rate), _) => format_rate(rate),
-                    (None, BytesState::NotCounted) => "n/a".to_string(),
-                    (None, _) => dash(),
-                };
                 Row::new([
                     Cell::from(Span::styled(
                         format!("● {}", label(&self.map.nodes[e.from])),
@@ -457,8 +445,8 @@ impl ServiceMapView {
                     )),
                     Cell::from(label(&self.map.nodes[e.to])),
                     Cell::from(via(e)),
-                    Cell::from(format_per_sec(e.conn_rate)),
-                    Cell::from(throughput),
+                    Cell::from(format_per_sec(e.request_rate)),
+                    Cell::from(format_rate(e.bytes_rate)),
                     Cell::from(e.response.map_or_else(dash, |l| {
                         format!("{} / {}", format_duration(l.p50), format_duration(l.p95))
                     })),
@@ -515,28 +503,19 @@ impl ServiceMapView {
             ));
         }
 
-        let mut totals = format!("{} connections", e.total_connections);
-        if self.map.bytes == BytesState::Counted {
-            totals.push_str(&format!(", {} moved", format_bytes(e.total_bytes as f64)));
-        }
-        let timings = if e.response.is_none() && e.only_long_lived() {
-            vec![Span::styled(
-                "not timed: only new connections are, and this pair reuses long-lived ones",
-                muted,
-            )]
-        } else {
-            vec![
-                Span::styled("response ", muted),
-                Span::styled(latency_detail(e.response), normal),
-                Span::styled("   connect ", muted),
-                Span::styled(latency_detail(e.connect), normal),
-            ]
-        };
-        let mut second = timings;
-        second.extend([
+        let totals = format!(
+            "{} connections, {} moved",
+            e.total_connections,
+            format_bytes(e.total_bytes as f64)
+        );
+        let second = vec![
+            Span::styled("response ", muted),
+            Span::styled(latency_detail(e.response), normal),
+            Span::styled("   connect ", muted),
+            Span::styled(latency_detail(e.connect), normal),
             Span::styled("   since the map opened: ", muted),
             Span::styled(totals, normal),
-        ]);
+        ];
 
         let mut third = vec![Span::styled(
             "rates over the last 10s, timings and errors over the last minute",
@@ -546,12 +525,6 @@ impl ServiceMapView {
             third.insert(
                 0,
                 Span::styled(format!("{}   ", errors), self.styles.error_text),
-            );
-        }
-        if let Some(reason) = &e.drop_reason {
-            third.insert(
-                1,
-                Span::styled(format!("last drop: {}   ", reason), self.styles.error_text),
             );
         }
 
@@ -589,7 +562,8 @@ fn subtitle(node: &MapNode) -> String {
         NodeKind::Workload | NodeKind::Pod => format!("{} · {}", node.kind_label, node.namespace),
         NodeKind::Host => "kubelet, API server, host network".to_string(),
         NodeKind::Outside => "outside the cluster".to_string(),
-        NodeKind::Other => "pod gone or unknown".to_string(),
+        NodeKind::Service => format!("Service · {} · no ready pods", node.namespace),
+        NodeKind::Gone => "deleted, or never started".to_string(),
     }
 }
 
@@ -607,8 +581,8 @@ fn errors(e: &MapEdge) -> Option<String> {
     if e.resets > 0 {
         parts.push(format!("{} reset", e.resets));
     }
-    if e.drops > 0 {
-        parts.push(format!("{} dropped", e.drops));
+    if e.unanswered > 0 {
+        parts.push(format!("{} unanswered", e.unanswered));
     }
     (!parts.is_empty()).then(|| parts.join(", "))
 }

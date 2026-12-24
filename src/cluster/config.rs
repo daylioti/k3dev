@@ -264,10 +264,8 @@ impl ClusterConfig {
         )
     }
 
-    /// Cilium agent state directory: its API socket, which the CNI plugin dials,
-    /// and per-endpoint state. The agent is a pod on the host daemon while the
-    /// plugin runs inside the server container, so the directory sits under
-    /// Docker's data root, which both see at the same path.
+    /// State directory of the Cilium agent, on the host. Only clusters created
+    /// while k3dev ran Cilium have one; destroying them removes it.
     pub fn cilium_run_dir(&self, docker_root: &str) -> String {
         format!(
             "{}/cilium-{}",
@@ -276,9 +274,7 @@ impl ClusterConfig {
         )
     }
 
-    /// bpffs mount that holds this cluster's pinned eBPF maps. Every cluster's
-    /// agent sees the host's /sys/fs/bpf, so a shared pin root would hand one
-    /// cluster another's maps; each gets its own bpffs instance below it.
+    /// The same clusters' mount for pinned eBPF maps, also on the host
     pub fn cilium_bpf_root(&self) -> String {
         format!("/sys/fs/bpf/k3dev-{}", self.cluster_name)
     }
@@ -320,6 +316,11 @@ impl ClusterConfig {
     /// Pod CIDR: 10.{42 + 2i}.0.0/16 (index 0 == the k3s default)
     pub fn cluster_cidr(&self) -> String {
         format!("10.{}.0.0/16", 42 + 2 * self.cluster_index)
+    }
+
+    /// The part of `cluster_cidr` the cluster's one node gives its pods
+    pub fn pod_cidr(&self) -> String {
+        format!("10.{}.0.0/24", 42 + 2 * self.cluster_index)
     }
 
     /// Service CIDR: 10.{43 + 2i}.0.0/16

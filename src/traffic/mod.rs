@@ -1,16 +1,16 @@
 //! Service map: who talks to whom in the cluster, how often, how fast.
 //!
-//! Built from Cilium's eBPF datapath: Hubble flow events give connections,
-//! TCP handshake and first-response timings and drops; the conntrack table's
-//! byte counters give throughput. Shared by the TUI and the desktop app.
+//! Measured by `k3dev-net watch` on the cluster's node: the kernel's
+//! connection table says who is connected and through which Service; packet
+//! headers give requests, throughput, timings and failures. Shared by the TUI
+//! and the desktop app.
 
-pub mod conntrack;
 pub mod graph;
-pub mod hubble;
 pub mod layout;
 pub mod source;
+pub mod watch;
 
-pub use graph::{BytesState, EdgeHealth, Latency, MapEdge, MapNode, NodeKind, ServiceMap};
+pub use graph::{EdgeHealth, Latency, MapEdge, MapNode, NodeKind, ServiceMap};
 pub use layout::{layout, Layout};
 pub use source::{spawn, SourceStatus, Update};
 

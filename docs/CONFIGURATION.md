@@ -50,7 +50,7 @@ infrastructure:
     image: "traefik:v3.3"
 
   speedup:                     # snapshot-based fast startup (see note below)
-    use_snapshot: true         # first start ~30-60s (creates snapshot); later ~5-10s
+    use_snapshot: true         # false = build every new cluster from scratch
     snapshot_auto_cleanup: true  # delete old snapshots when config changes
 
   limits:                      # hard caps for the whole cluster; omit = no limit
@@ -249,7 +249,7 @@ infrastructure:
   limits.
 
 Needs cgroup v2. With memory below about 1 GiB, k3s and the system pods
-(Cilium, CoreDNS, Traefik) may not come up, and start warns about it.
+(CoreDNS, Traefik) may not come up, and start warns about it.
 
 A cluster container created before limits existed runs k3s outside the
 cluster's cgroup. Its pods are still limited, and start warns that k3s isn't.
@@ -271,6 +271,11 @@ kept snapshot restores the old k3s build even after the image is gone. Moving to
 `latest` therefore needs both: remove the cached image *and* drop the snapshots
 (`k3dev delete-snapshots`, or `k3dev destroy --all`). Pin a version tag when you need a
 specific k3s release.
+
+The image also has a base snapshot: the state of a cluster with Traefik already
+installed, without any keys, tokens or addresses. A new cluster starts from it
+instead of installing Traefik with Helm again. `speedup.use_snapshot: false` turns
+this off along with the cluster's own snapshots.
 
 Set `k3s_image_repo: "rancher/k3s"` to use the upstream image instead; k3dev then
 injects the helpers into the running container at startup (the previous behavior).

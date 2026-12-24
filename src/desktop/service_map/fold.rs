@@ -108,8 +108,7 @@ pub fn fold(map: &ServiceMap, collapsed: &BTreeSet<String>, hidden: &BTreeSet<St
         map: ServiceMap {
             nodes: kept_nodes,
             edges,
-            flows: map.flows,
-            bytes: map.bytes,
+            requests: map.requests,
         },
         members: kept_members,
         pairs,
@@ -129,18 +128,12 @@ fn merge(a: &mut MapEdge, b: &MapEdge) {
             a.services.push(service.clone());
         }
     }
-    a.conn_rate += b.conn_rate;
-    a.bytes_rate = match (a.bytes_rate, b.bytes_rate) {
-        (Some(x), Some(y)) => Some(x + y),
-        (x, y) => x.or(y),
-    };
+    a.request_rate += b.request_rate;
+    a.bytes_rate += b.bytes_rate;
     a.response = slowest(a.response, b.response);
     a.connect = slowest(a.connect, b.connect);
     a.resets += b.resets;
-    a.drops += b.drops;
-    if a.drop_reason.is_none() {
-        a.drop_reason = b.drop_reason.clone();
-    }
+    a.unanswered += b.unanswered;
     a.opened_recent += b.opened_recent;
     a.total_connections += b.total_connections;
     a.total_bytes += b.total_bytes;
@@ -200,7 +193,7 @@ pub fn namespaces(map: &ServiceMap) -> Vec<NamespaceInfo> {
         if let Some(to) = to {
             if from != Some(to) {
                 if let Some(info) = by_name.get_mut(to) {
-                    info.rate_in += e.conn_rate;
+                    info.rate_in += e.request_rate;
                 }
             }
         }
@@ -229,8 +222,8 @@ mod tests {
             to,
             ports: vec!["80/TCP".into()],
             services: Vec::new(),
-            conn_rate: rate,
-            bytes_rate: Some(100.0),
+            request_rate: rate,
+            bytes_rate: 100.0,
             response: p95_ms.map(|ms| Latency {
                 p50: Duration::from_millis(ms / 2),
                 p95: Duration::from_millis(ms),
@@ -239,8 +232,7 @@ mod tests {
             }),
             connect: None,
             resets: 0,
-            drops: 0,
-            drop_reason: None,
+            unanswered: 0,
             opened_recent: 5,
             total_connections: 50,
             total_bytes: 1000,
@@ -303,7 +295,7 @@ mod tests {
             .iter()
             .find(|e| e.from == 1 && e.to == 1)
             .unwrap();
-        assert_eq!(inner.conn_rate, 3.0);
+        assert_eq!(inner.request_rate, 3.0);
         assert_eq!(f.map.edges.len(), 5);
 
         // Two namespaces collapsed: billing's pair turns internal, and its
@@ -352,8 +344,8 @@ mod tests {
             .unwrap();
         let e = &f.map.edges[at];
         assert_eq!(f.pairs[at], 2);
-        assert_eq!(e.conn_rate, 6.0);
-        assert_eq!(e.bytes_rate, Some(200.0));
+        assert_eq!(e.request_rate, 6.0);
+        assert_eq!(e.bytes_rate, 200.0);
         assert_eq!(e.total_connections, 100);
         let r = e.response.unwrap();
         assert_eq!((r.p95, r.samples), (Duration::from_millis(10), 14));

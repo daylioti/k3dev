@@ -1,4 +1,4 @@
-//! Build script: ensures Linux binaries (k3dev-agent, socat) exist in assets/.
+//! Build script: ensures Linux binaries (k3dev-agent, k3dev-net, socat) exist in assets/.
 //!
 //! Asset resolution order for socat:
 //!   1. Already exists as valid ELF → skip
@@ -22,6 +22,7 @@ fn main() {
     let assets_dir = project_dir.join("assets");
     let agent_dir = project_dir.join("agent");
     let criproxy_dir = project_dir.join("criproxy");
+    let net_dir = project_dir.join("net");
 
     std::fs::create_dir_all(&assets_dir).unwrap();
 
@@ -32,6 +33,7 @@ fn main() {
     for arch in &arches {
         let agent_path = assets_dir.join(format!("k3dev-agent-{}", arch));
         let criproxy_path = assets_dir.join(format!("k3dev-criproxy-{}", arch));
+        let net_path = assets_dir.join(format!("k3dev-net-{}", arch));
         let socat_path = assets_dir.join(format!("socat-{}", arch));
 
         if *arch == host_arch {
@@ -52,6 +54,10 @@ fn main() {
             {
                 build_helper(&criproxy_dir, &assets_dir, arch, "k3dev-criproxy");
             }
+
+            if needs_build(&net_path) || helper_source_is_newer(&net_dir, &net_path) {
+                build_helper(&net_dir, &assets_dir, arch, "k3dev-net");
+            }
         } else {
             // Create placeholder for non-host arch (guarded by #[cfg(target_arch)])
             if !agent_path.exists() {
@@ -59,6 +65,9 @@ fn main() {
             }
             if !criproxy_path.exists() {
                 std::fs::write(&criproxy_path, "placeholder").unwrap();
+            }
+            if !net_path.exists() {
+                std::fs::write(&net_path, "placeholder").unwrap();
             }
             if !socat_path.exists() {
                 std::fs::write(&socat_path, "placeholder").unwrap();
@@ -68,6 +77,7 @@ fn main() {
         // Rerun if assets change
         println!("cargo:rerun-if-changed={}", agent_path.display());
         println!("cargo:rerun-if-changed={}", criproxy_path.display());
+        println!("cargo:rerun-if-changed={}", net_path.display());
         println!("cargo:rerun-if-changed={}", socat_path.display());
     }
 
@@ -75,6 +85,8 @@ fn main() {
     println!("cargo:rerun-if-changed=agent/Cargo.toml");
     println!("cargo:rerun-if-changed=criproxy/src/main.rs");
     println!("cargo:rerun-if-changed=criproxy/Cargo.toml");
+    println!("cargo:rerun-if-changed=net/src");
+    println!("cargo:rerun-if-changed=net/Cargo.toml");
 
     emit_version(&project_dir);
 }
@@ -127,14 +139,15 @@ fn helper_source_is_newer(src_dir: &Path, asset: &Path) -> bool {
         return true;
     };
 
-    for file in ["src/main.rs", "Cargo.toml"] {
-        if let Ok(src_mtime) = std::fs::metadata(src_dir.join(file)).and_then(|m| m.modified()) {
-            if src_mtime > asset_mtime {
-                return true;
-            }
-        }
-    }
-    false
+    let sources = std::fs::read_dir(src_dir.join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path());
+    sources
+        .chain([src_dir.join("Cargo.toml")])
+        .filter_map(|file| std::fs::metadata(file).and_then(|m| m.modified()).ok())
+        .any(|src_mtime| src_mtime > asset_mtime)
 }
 
 fn needs_build(path: &Path) -> bool {
@@ -333,7 +346,7 @@ fn try_native_build_socat(assets_dir: &Path, arch: &str) -> bool {
 // k3dev-agent: Docker build → native musl build → placeholder
 // ---------------------------------------------------------------------------
 
-/// Build one of this repo's helper binaries (k3dev-agent, k3dev-criproxy) as a
+/// Build one of this repo's helper binaries (agent, criproxy, net) as a
 /// static musl executable and drop it in assets/.
 fn build_helper(src_dir: &Path, assets_dir: &Path, arch: &str, bin: &str) {
     let target = format!("{}-unknown-linux-musl", arch);

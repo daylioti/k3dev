@@ -1,4 +1,3 @@
-pub(crate) mod cilium;
 pub(crate) mod config;
 pub(crate) mod config_registry;
 pub mod diagnostics;
@@ -6,9 +5,10 @@ pub(crate) mod docker;
 #[cfg(target_os = "macos")]
 pub mod docker_relay;
 mod ingress;
-mod k3s;
+pub(crate) mod k3s;
 pub(crate) mod kube_ops;
 mod local_ca;
+pub(crate) mod network;
 mod platform;
 mod port_forward;
 pub(crate) mod registry;
