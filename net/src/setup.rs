@@ -22,8 +22,14 @@ pub fn run(range: PodRange) -> Result<(), String> {
 
     let gateway = format!("{}/32", range.gateway());
     let pods = range.to_string();
-    // One address for the node on every pod's link. It sits on `lo` because
-    // Linux answers ARP for any of its addresses on any interface.
+    // One address for the node on every pod's link. It sits on `lo`, so the
+    // node has to answer ARP on one interface for an address of another. That
+    // is the kernel's default, but the container starts with the host's
+    // settings, and some hosts turn it off. New pod links copy `default`.
+    for conf in ["all", "default"] {
+        fs::write(format!("/proc/sys/net/ipv4/conf/{}/arp_ignore", conf), "0")
+            .map_err(|e| format!("letting pods find their gateway: {}", e))?;
+    }
     command("ip", &["addr", "replace", &gateway, "dev", "lo"])?;
     // Addresses no pod holds fail at once instead of leaving through eth0
     command("ip", &["route", "replace", "unreachable", &pods])?;

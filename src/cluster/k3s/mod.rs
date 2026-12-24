@@ -71,7 +71,7 @@ impl K3sManager {
 
     /// Version of the embedded k3dev-net. Bump in lockstep with
     /// `net/src/main.rs::VERSION`. An integer, like the proxy's.
-    pub(crate) const NET_VERSION: &'static str = "1";
+    pub(crate) const NET_VERSION: &'static str = "2";
 
     /// Socket cri-dockerd talks to — served by k3dev-criproxy
     pub(crate) const PROXY_DOCKER_SOCK: &'static str = "/var/run/docker.sock";
@@ -370,6 +370,10 @@ impl K3sManager {
                         )))
                         .await;
                 }
+            }
+            // Likewise the pod network, which the entrypoint sets up once
+            if let Err(e) = setup::upload_net(&self.docker, &self.config.container_name).await {
+                tracing::warn!(error = %e, "Failed to update k3dev-net before start");
             }
             // kubelet reads its config once, when it starts
             self.check_limits(self.write_kubelet_limits().await)?;
