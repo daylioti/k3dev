@@ -44,10 +44,9 @@ jobs:
           grep -m1 '^version' Cargo.toml
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100"
-          targets: ${{ matrix.target }},x86_64-unknown-linux-musl
+        run: |
+          rustup toolchain install 1.100 --profile minimal --no-self-update --target "${{ matrix.target }},x86_64-unknown-linux-musl"
+          rustup default 1.100
 
       - name: Install cross-compilation tools
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -243,10 +242,9 @@ jobs:
           grep -m1 '^version' Cargo.toml
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100"
-          targets: ${{ matrix.target }}
+        run: |
+          rustup toolchain install 1.100 --profile minimal --no-self-update --target "${{ matrix.target }}"
+          rustup default 1.100
 
       - name: Cache cargo registry
         uses: actions/cache@v6
