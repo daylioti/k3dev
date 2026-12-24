@@ -444,15 +444,24 @@ pub(crate) async fn ensure_agent(docker: &DockerManager, container: &str) -> Res
         .context("Failed to install k3dev-agent")
 }
 
-/// Install the embedded k3dev-net in `container` unless the one there is
-/// already this build's. Cluster start and the service map both need it.
-pub(crate) async fn ensure_net(docker: &DockerManager, container: &str) -> Result<()> {
+/// Copy the embedded k3dev-net into `container`, which may be stopped.
+pub(super) async fn upload_net(docker: &DockerManager, container: &str) -> Result<()> {
     #[cfg(target_arch = "x86_64")]
     const NET_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-net-x86_64");
 
     #[cfg(target_arch = "aarch64")]
     const NET_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-net-aarch64");
 
+    tracing::info!(name = "k3dev-net", "uploading binary to container");
+    docker
+        .copy_to_container(container, "k3dev-net", NET_BINARY, "/usr/local/bin")
+        .await
+        .context("Failed to install k3dev-net")
+}
+
+/// Install the embedded k3dev-net in `container` unless the one there is
+/// already this build's. Cluster start and the service map both need it.
+pub(crate) async fn ensure_net(docker: &DockerManager, container: &str) -> Result<()> {
     const PATH: &str = "/usr/local/bin/k3dev-net";
     let expected = format!("k3dev-net {}", K3sManager::NET_VERSION);
     let installed = || async {
@@ -469,11 +478,7 @@ pub(crate) async fn ensure_net(docker: &DockerManager, container: &str) -> Resul
     let _ = docker
         .exec_in_container(container, &["mkdir", "-p", "/usr/local/bin"])
         .await;
-    tracing::info!(name = "k3dev-net", "uploading binary to container");
-    docker
-        .copy_to_container(container, "k3dev-net", NET_BINARY, "/usr/local/bin")
-        .await
-        .context("Failed to install k3dev-net")?;
+    upload_net(docker, container).await?;
     // The entrypoint waits for it, so a build placeholder or a binary for
     // another architecture would otherwise surface as an API timeout
     anyhow::ensure!(

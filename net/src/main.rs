@@ -29,7 +29,7 @@ mod watch;
 /// Bump whenever the CLI contract, the pod wiring or the output format
 /// changes, in lockstep with `K3sManager::NET_VERSION`. An integer: the
 /// container entrypoint compares it numerically.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 fn main() {
     if std::env::var_os("CNI_COMMAND").is_some() {
