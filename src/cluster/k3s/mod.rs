@@ -7,10 +7,12 @@
 //!
 //! The implementation is split across multiple files:
 //! - `mod.rs` - Core struct and lifecycle methods
+//! - `base.rs` - Seeding new clusters from the image's base snapshot
 //! - `setup.rs` - Setup utilities (API wait, socat, kubeconfig, etc.)
 //! - `snapshots.rs` - Snapshot-based startup optimization
 //! - `status.rs` - ClusterStatus enum
 
+mod base;
 mod limits;
 mod setup;
 mod snapshots;
@@ -129,12 +131,14 @@ impl K3sManager {
         )
     }
 
-    /// Shell run before k3s starts: the pod network and the CRI proxy.
+    /// Shell run before k3s starts: the pod network, the CRI proxy, and what is
+    /// left to create in a cluster seeded from the base snapshot.
     pub(crate) fn server_prologue(config: &ClusterConfig, use_proxy: bool) -> String {
         let mut script = crate::cluster::network::prologue(config);
         if use_proxy {
             script.push_str(&Self::criproxy_prologue(config));
         }
+        script.push_str(&Self::base_objects_script());
         script
     }
 
@@ -565,12 +569,18 @@ impl K3sManager {
             );
         }
 
+        // Turning snapshots off asks for a cluster built from scratch
+        let seed = if self.config.speedup.use_snapshot {
+            Self::base_seed_script(&self.config)
+        } else {
+            String::new()
+        };
         let k3s_command = vec![
             "/bin/sh".to_string(),
             "-c".to_string(),
             format!(
                 "mkdir -p /run/k3s {cgroup_path} && \
-                 {prologue}{server}",
+                 {seed}{prologue}{server}",
                 cgroup_path = self.config.cgroup_root_path(),
                 prologue = Self::server_prologue(&self.config, use_proxy),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),

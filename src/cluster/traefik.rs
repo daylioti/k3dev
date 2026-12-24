@@ -48,6 +48,7 @@ impl TraefikManager {
             self.wait_for_traefik(&output_tx).await
         });
         configured?;
+        self.apply_dashboard_route().await?;
 
         let _ = output_tx
             .send(OutputLine::success("Traefik configured successfully"))
@@ -143,17 +144,15 @@ impl TraefikManager {
             .send(OutputLine::info("Applying Traefik configuration..."))
             .await;
 
-        let dashboard_domain = self.config.traefik_dashboard_domain();
-        let match_rule = format!(
-            "Host(`{}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))",
-            dashboard_domain
-        );
-
         // HelmChartConfig to customize K3s built-in Traefik.
         // These nodePorts are *in-cluster* and stay 80/443 for every cluster —
         // `http_port`/`https_port` are host-side only, mapped by the router or a
         // direct publish. Conflating them would give a cluster on host 8080 a
         // NodePort of 8080.
+        //
+        // Nothing here may depend on the cluster. The k3s image ships with this
+        // chart installed (see docker/base-snapshot), and any difference makes
+        // k3s run the Helm install again.
         let helm_chart_config = format!(
             r#"apiVersion: helm.cattle.io/v1
 kind: HelmChartConfig
@@ -179,20 +178,40 @@ spec:
         allowEmptyServices: true
     ingressRoute:
       dashboard:
-        enabled: true
-        matchRule: "{match_rule}"
-        entryPoints:
-          - websecure
+        enabled: false
 "#,
             http_port = crate::cluster::config::NODEPORT_HTTP,
             https_port = crate::cluster::config::NODEPORT_HTTPS,
-            match_rule = match_rule,
         );
 
         // Apply via kube API
         self.kube_ops.apply_yaml(&helm_chart_config).await?;
 
         Ok(())
+    }
+
+    /// Publish the Traefik dashboard on this cluster's domain. Not left to the
+    /// chart, whose values are the same for every cluster.
+    async fn apply_dashboard_route(&mut self) -> Result<()> {
+        let route = format!(
+            r#"apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: k3dev-dashboard
+  namespace: kube-system
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: "Host(`{domain}`) && (PathPrefix(`/dashboard`) || PathPrefix(`/api`))"
+      services:
+        - kind: TraefikService
+          name: api@internal
+"#,
+            domain = self.config.traefik_dashboard_domain(),
+        );
+        self.kube_ops.apply_yaml(&route).await
     }
 
     /// Wait for Traefik deployment to be ready
