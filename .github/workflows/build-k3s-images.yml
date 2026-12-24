@@ -1,6 +1,6 @@
 name: Build k3s images
 
-# Builds custom multi-arch k3s images (rancher/k3s + socat + k3dev-agent + k3dev-criproxy baked in)
+# Builds custom multi-arch k3s images (rancher/k3s + socat + k3dev-agent + k3dev-criproxy + k3dev-net baked in)
 # and pushes them to GitHub Container Registry (ghcr.io).
 #
 # Versions are auto-discovered: the latest patch of the newest 4 k3s minor lines
@@ -127,7 +127,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p helpers
-          for crate in agent criproxy; do
+          for crate in agent criproxy net; do
             bin="k3dev-${crate}"
             cross build --release --target x86_64-unknown-linux-musl  --manifest-path "${crate}/Cargo.toml"
             cross build --release --target aarch64-unknown-linux-musl --manifest-path "${crate}/Cargo.toml"
@@ -175,6 +175,7 @@ jobs:
           ls -lh helpers
           for f in k3dev-agent-amd64 k3dev-agent-arm64 \
                    k3dev-criproxy-amd64 k3dev-criproxy-arm64 \
+                   k3dev-net-amd64 k3dev-net-arm64 \
                    socat-amd64 socat-arm64; do
             file "helpers/$f" | grep -q ELF || { echo "::error::helpers/$f is not an ELF binary"; exit 1; }
           done

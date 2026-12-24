@@ -412,8 +412,8 @@ impl PlatformInfo {
     /// Warning when the host's per-user inotify instance limit has no room for
     /// `clusters` running clusters, with the command that raises it.
     ///
-    /// Every pod container's shim, each kubelet and k3s itself, and each
-    /// Cilium agent hold inotify instances, all as root on the Docker host.
+    /// Every pod container's shim, each kubelet and k3s itself hold inotify
+    /// instances, all as root on the Docker host.
     /// When they run out kubelet fails to start ("too many open files") and
     /// the cluster never answers. Many distributions default to 128, which
     /// is about three clusters. `None` when it fits, or when the limit that

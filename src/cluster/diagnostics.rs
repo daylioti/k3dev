@@ -181,17 +181,6 @@ async fn check_arch_mismatch() -> Result<Option<String>, String> {
     }
 }
 
-/// Oldest kernel the bundled Cilium release supports
-const CILIUM_MIN_KERNEL: (u32, u32) = (5, 10);
-
-/// `(major, minor)` of a kernel release string such as `6.8.0-142-generic`
-fn kernel_major_minor(release: &str) -> Option<(u32, u32)> {
-    let mut parts = release.split(|c: char| !c.is_ascii_digit());
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    Some((major, minor))
-}
-
 /// Format a list of items, showing at most `max` with a "(+N)" suffix for the rest.
 fn truncated_list(items: &[&str], max: usize) -> String {
     let shown: Vec<_> = items.iter().take(max).copied().collect();
@@ -403,11 +392,6 @@ fn build_preflight_list(config: &ClusterConfig, api_port: u16) -> Vec<Diagnostic
         ),
         ("pre_docker_disk", CAT_PREFLIGHT_DOCKER, "Docker disk space"),
         (
-            "pre_kernel_ebpf",
-            CAT_PREFLIGHT_DOCKER,
-            "Kernel supports Cilium (eBPF)",
-        ),
-        (
             "pre_inotify",
             CAT_PREFLIGHT_DOCKER,
             "inotify instance limit",
@@ -525,25 +509,6 @@ async fn execute_preflight_test(
             match PlatformInfo::inotify_shortfall(others + 1) {
                 Some(warning) => Err(warning),
                 None => Ok(None),
-            }
-        }
-        "pre_kernel_ebpf" => {
-            // Pods share the Docker host's kernel, and Cilium loads its eBPF
-            // programs into it.
-            let docker = docker_mgr()?;
-            let info = docker
-                .client
-                .info()
-                .await
-                .map_err(|e| format!("docker info failed: {}", e))?;
-            let kernel = info.kernel_version.unwrap_or_default();
-            match kernel_major_minor(&kernel) {
-                Some(v) if v < CILIUM_MIN_KERNEL => Err(format!(
-                    "kernel {} is older than {}.{}, which Cilium requires",
-                    kernel, CILIUM_MIN_KERNEL.0, CILIUM_MIN_KERNEL.1
-                )),
-                Some(_) => Ok(Some(kernel)),
-                None => Ok(Some(format!("{} (version not recognized)", kernel))),
             }
         }
         "pre_docker_disk" => {
@@ -1017,60 +982,17 @@ async fn execute_test(test_id: &str, config: &ClusterConfig) -> Result<Option<St
             }
         }
         "cni_running" => {
-            // Cilium, or the flannel k3s embeds when there is no CRI proxy
-            // (TCP Docker endpoint). The config kubelet uses tells which.
-            let docker = docker_mgr()?;
-
-            let confs = docker
-                .exec_in_container(
-                    &config.container_name,
-                    &["ls", "/var/lib/rancher/k3s/agent/etc/cni/net.d"],
-                )
-                .await
-                .unwrap_or_default();
-
-            if confs.lines().any(|l| l.trim() == "05-cilium.conflist") {
-                let k8s = init_k8s_client(config).await?;
-                let pods = k8s
-                    .list_pods("kube-system", Some("k8s-app=cilium"))
-                    .await
-                    .map_err(|e| format!("failed to list pods: {}", e))?;
-                return if pods.iter().any(|p| p.status == "Running" && p.ready) {
-                    Ok(Some(format!(
-                        "Cilium {} (eBPF)",
-                        crate::cluster::cilium::VERSION
-                    )))
-                } else {
-                    Err("Cilium agent is not ready".to_string())
-                };
-            }
-
-            if !confs.lines().any(|l| l.trim() == "10-flannel.conflist") {
-                return Err("no CNI config in the k3s container".to_string());
-            }
-
-            let subnet = docker
-                .exec_in_container(
-                    &config.container_name,
-                    &[
-                        "sh",
-                        "-c",
-                        "cat /run/flannel/subnet.env 2>/dev/null || echo 'missing'",
-                    ],
-                )
+            let conflist = crate::cluster::network::CONFLIST;
+            let installed = docker_mgr()?
+                .exec_status(&config.container_name, &["test", "-f", conflist])
                 .await
                 .map_err(|e| format!("exec failed: {}", e))?;
-
-            if subnet.contains("FLANNEL_NETWORK") {
-                // Extract the network CIDR for display
-                let network = subnet
-                    .lines()
-                    .find(|l| l.starts_with("FLANNEL_NETWORK="))
-                    .and_then(|l| l.strip_prefix("FLANNEL_NETWORK="))
-                    .unwrap_or("configured");
-                Ok(Some(format!("flannel (embedded), {}", network)))
+            if installed {
+                Ok(Some(format!("k3dev-net, {}", config.pod_cidr())))
             } else {
-                Err("flannel subnet not configured".to_string())
+                Ok(Some(
+                    "from an older k3dev; recreate the cluster to replace it".to_string(),
+                ))
             }
         }
         "host_ports_reachable" => {
@@ -1887,20 +1809,6 @@ async fn deep_cleanup(config: &ClusterConfig) -> Result<Option<String>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn kernel_major_minor_reads_distro_release_strings() {
-        assert_eq!(kernel_major_minor("6.8.0-142-generic"), Some((6, 8)));
-        assert_eq!(kernel_major_minor("5.10.0"), Some((5, 10)));
-        assert_eq!(
-            kernel_major_minor("4.18.0-553.el8_10.x86_64"),
-            Some((4, 18))
-        );
-        assert_eq!(kernel_major_minor("6.10.14-linuxkit"), Some((6, 10)));
-        assert_eq!(kernel_major_minor(""), None);
-        assert!(kernel_major_minor("5.4.0").unwrap() < CILIUM_MIN_KERNEL);
-        assert!(kernel_major_minor("6.1.0").unwrap() >= CILIUM_MIN_KERNEL);
-    }
 
     #[test]
     fn test_build_test_list() {

@@ -1,4 +1,4 @@
-//! The service map's state: the latest map from the flow stream, how it is
+//! The service map's state: the latest map from the traffic stream, how it is
 //! folded and laid out, where the camera looks, and what the pointer is
 //! doing. Rendering lives in `ui::traffic`.
 
@@ -141,7 +141,7 @@ pub struct Frame {
     pub moving: bool,
 }
 
-/// The service map view: the latest map from the flow stream and how it is
+/// The service map view: the latest map from the traffic stream and how it is
 /// shown. The stream only runs while the view is on screen.
 pub struct Traffic {
     pub status: SourceStatus,
@@ -922,13 +922,12 @@ mod tests {
             to,
             ports: Vec::new(),
             services: Vec::new(),
-            conn_rate: 1.0,
-            bytes_rate: None,
+            request_rate: 1.0,
+            bytes_rate: 0.0,
             response: None,
             connect: None,
             resets: 0,
-            drops: 0,
-            drop_reason: None,
+            unanswered: 0,
             opened_recent: 1,
             total_connections: 1,
             total_bytes: 0,

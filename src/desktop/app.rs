@@ -1793,7 +1793,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Run the flow stream exactly while the service map is on screen and
+    /// Run the traffic stream exactly while the service map is on screen and
     /// the cluster is up.
     fn sync_traffic(&mut self, cx: &mut Context<Self>) {
         let wanted = self.on_screen && self.view == View::Traffic && self.is_running();
@@ -1827,8 +1827,7 @@ impl Workspace {
                     }
                 },
             };
-            let mut updates =
-                traffic::spawn(client.client().clone(), config.cilium_bpf_root(), cancel);
+            let mut updates = traffic::spawn(client.client().clone(), config, cancel);
             while let Some(update) = updates.recv().await {
                 if tx.send(update).await.is_err() {
                     break;

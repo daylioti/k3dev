@@ -23,7 +23,7 @@ const CPU_PERIOD_USEC: u64 = 100_000;
 /// Shortest quota the kernel accepts in `cpu.max`
 const MIN_CPU_QUOTA_USEC: u64 = 1_000;
 
-/// Below this, k3s and the system pods (Cilium, CoreDNS, Traefik) may not fit
+/// Below this, k3s and the system pods (CoreDNS, Traefik) may not fit
 const LOW_MEMORY_BYTES: u64 = 1024 * 1024 * 1024;
 
 impl K3sManager {

@@ -7,8 +7,8 @@ use gpui::{
 
 use crate::traffic::graph::{LATENCY_WINDOW, RATE_WINDOW};
 use crate::traffic::{
-    format_bytes, format_duration, format_per_sec, format_rate, BytesState, EdgeHealth, Latency,
-    NodeKind, ServiceMap,
+    format_bytes, format_duration, format_per_sec, format_rate, EdgeHealth, Latency, NodeKind,
+    ServiceMap,
 };
 
 use crate::desktop::app::Workspace;
@@ -79,22 +79,12 @@ fn latency_bar(l: Latency) -> Div {
         )
 }
 
-fn latency_section(
-    title: &'static str,
-    l: Option<Latency>,
-    explain: &'static str,
-    long_lived: bool,
-) -> Div {
+fn latency_section(title: &'static str, l: Option<Latency>, explain: &'static str) -> Div {
     let body = match l {
         None => div()
             .text_xs()
             .text_color(theme::text_faint())
-            .child(if long_lived {
-                "Not timed: only new connections are, and this pair reuses \
-                 long-lived (keep-alive) ones"
-            } else {
-                "No samples in the last minute"
-            }),
+            .child("No samples in the last minute"),
         Some(l) => div()
             .flex()
             .flex_col()
@@ -262,23 +252,13 @@ impl Workspace {
             EdgeHealth::Failing => ("Errors".to_string(), theme::red()),
         };
         let rate_hint = format!("last {} s", RATE_WINDOW.as_secs());
-        let throughput = match (e.bytes_rate, map.bytes) {
-            (Some(rate), _) => metric("Throughput", format_rate(rate), "both directions"),
-            (None, BytesState::NotCounted) => metric(
-                "Throughput",
-                "n/a",
-                "This cluster's datapath doesn't count bytes; recreate it to see throughput.",
-            ),
-            (None, _) => metric("Throughput", "—", "first counters arrive within seconds"),
-        };
-        let mut totals = format!("{} connections", e.total_connections);
-        if map.bytes == BytesState::Counted {
-            totals.push_str(&format!(" · {}", format_bytes(e.total_bytes as f64)));
-        }
-        let errors_hint = match &e.drop_reason {
-            Some(reason) => format!("last drop: {}", reason),
-            None => format!("last {} s", LATENCY_WINDOW.as_secs()),
-        };
+        let throughput = metric("Throughput", format_rate(e.bytes_rate), "both directions");
+        let totals = format!(
+            "{} connections · {}",
+            e.total_connections,
+            format_bytes(e.total_bytes as f64)
+        );
+        let errors_hint = format!("last {} s", LATENCY_WINDOW.as_secs());
         let end = |name: &str, color: gpui::Rgba| {
             div()
                 .flex()
@@ -340,9 +320,12 @@ impl Workspace {
             .child(
                 section("TRAFFIC")
                     .child(metric(
-                        "Connections",
-                        format!("{} /s", format_per_sec(e.conn_rate).trim_end_matches("/s")),
-                        format!("new TCP connections or UDP exchanges, {}", rate_hint),
+                        "Requests",
+                        format!(
+                            "{} /s",
+                            format_per_sec(e.request_rate).trim_end_matches("/s")
+                        ),
+                        format!("on new and reused connections, {}", rate_hint),
                     ))
                     .child(throughput)
                     .child(metric("Since the map opened", totals, "")),
@@ -350,20 +333,18 @@ impl Workspace {
             .child(latency_section(
                 "RESPONSE TIME",
                 e.response,
-                "First request packet to the first answer, per connection: \
+                "Request to the first packet of its answer: \
                  how long the server took to start responding.",
-                e.only_long_lived(),
             ))
             .child(latency_section(
                 "CONNECT TIME",
                 e.connect,
                 "TCP handshake, SYN to SYN-ACK: network and accept-queue delay.",
-                e.only_long_lived(),
             ))
             .child(
                 section("ERRORS")
                     .child(metric("Connections reset", e.resets.to_string(), ""))
-                    .child(metric("Packets dropped", e.drops.to_string(), errors_hint)),
+                    .child(metric("No answer", e.unanswered.to_string(), errors_hint)),
             )
             .child(
                 div()
@@ -425,7 +406,7 @@ impl Workspace {
             .edges
             .iter()
             .filter(|e| e.to == v && e.from != v)
-            .map(|e| e.conn_rate)
+            .map(|e| e.request_rate)
             .sum();
         let worst = map
             .edges
@@ -579,7 +560,7 @@ impl Workspace {
         let internal: Vec<usize> = (0..map.edges.len())
             .filter(|&i| inside(map.edges[i].from) && inside(map.edges[i].to))
             .collect();
-        let rate_in: f64 = incoming.iter().map(|&i| map.edges[i].conn_rate).sum();
+        let rate_in: f64 = incoming.iter().map(|&i| map.edges[i].request_rate).sum();
         let pair = |i: usize| pair_label(map, i);
         let ns = group.key.namespace().map(str::to_string);
         let line = match &group.key {
@@ -754,7 +735,11 @@ impl Workspace {
             .filter(|ns| !self.traffic.hidden.contains(&ns.name))
             .count();
         let mut busiest: Vec<usize> = (0..map.edges.len()).collect();
-        busiest.sort_by(|&a, &b| map.edges[b].conn_rate.total_cmp(&map.edges[a].conn_rate));
+        busiest.sort_by(|&a, &b| {
+            map.edges[b]
+                .request_rate
+                .total_cmp(&map.edges[a].request_rate)
+        });
         busiest.truncate(6);
         let mut slowest: Vec<usize> = (0..map.edges.len())
             .filter(|&i| map.edges[i].response.is_some())
@@ -813,7 +798,7 @@ impl Workspace {
                 })))
             })
             .child(div().text_xs().text_color(theme::text_faint()).child(
-                "Measured in the kernel by Cilium's eBPF datapath: no sidecars, \
+                "Measured from packet headers as they cross the node: no sidecars, \
                          no changes to the apps.",
             ))
     }

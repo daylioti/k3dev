@@ -16,7 +16,7 @@ mod setup;
 mod snapshots;
 mod status;
 
-pub(crate) use setup::ensure_agent;
+pub(crate) use setup::{ensure_agent, ensure_net};
 pub use status::ClusterStatus;
 
 /// Outcome of a cluster start operation
@@ -67,6 +67,10 @@ impl K3sManager {
     /// entrypoint compares it numerically.
     pub(crate) const CRIPROXY_VERSION: &'static str = "3";
 
+    /// Version of the embedded k3dev-net. Bump in lockstep with
+    /// `net/src/main.rs::VERSION`. An integer, like the proxy's.
+    pub(crate) const NET_VERSION: &'static str = "1";
+
     /// Socket cri-dockerd talks to — served by k3dev-criproxy
     pub(crate) const PROXY_DOCKER_SOCK: &'static str = "/var/run/docker.sock";
 
@@ -104,8 +108,8 @@ impl K3sManager {
     /// k3dev starting this container uploads its own, older proxy, and an
     /// outdated proxy beats a cluster that never comes up.
     ///
-    /// `--node` puts `hostNetwork` pods, the CNI agent among them, into this
-    /// container's network namespace.
+    /// `--node` puts `hostNetwork` pods into this container's network
+    /// namespace, which is the node's.
     pub(crate) fn criproxy_prologue(config: &ClusterConfig) -> String {
         format!(
             "i=0; until v=$(/usr/local/bin/k3dev-criproxy --version 2>/dev/null) && \
@@ -125,24 +129,13 @@ impl K3sManager {
         )
     }
 
-    /// Shell run before k3s starts: the CRI proxy and, with it, Cilium's node
-    /// setup. Without the proxy, `hostNetwork` pods land in the host's network
-    /// namespace, where a CNI agent must never run, so the cluster keeps the
-    /// flannel k3s embeds (see `k3s_server_args`).
-    pub(crate) fn server_prologue(
-        config: &ClusterConfig,
-        docker_root: &str,
-        use_proxy: bool,
-    ) -> String {
+    /// Shell run before k3s starts: the pod network and the CRI proxy.
+    pub(crate) fn server_prologue(config: &ClusterConfig, use_proxy: bool) -> String {
+        let mut script = crate::cluster::network::prologue(config);
         if use_proxy {
-            format!(
-                "{}{}",
-                crate::cluster::cilium::prologue(config, docker_root),
-                Self::criproxy_prologue(config)
-            )
-        } else {
-            String::new()
+            script.push_str(&Self::criproxy_prologue(config));
         }
+        script
     }
 
     /// Build the `k3s server` flag list shared by fresh and snapshot startup.
@@ -161,10 +154,6 @@ impl K3sManager {
         } else {
             String::new()
         };
-        // Cilium needs the proxy (see `server_prologue`). Single node, so the
-        // flannel fallback routes directly instead of through an overlay.
-        let flannel_backend = if use_proxy { "none" } else { "host-gw" };
-
         format!(
             "/bin/k3s server \
              --docker{docker_endpoint} \
@@ -173,7 +162,7 @@ impl K3sManager {
              --disable=servicelb \
              --disable-cloud-controller \
              --disable-network-policy \
-             --flannel-backend={flannel_backend} \
+             --flannel-backend=none \
              --cluster-cidr={cluster_cidr} \
              --service-cidr={service_cidr} \
              --cluster-dns={cluster_dns} \
@@ -187,7 +176,6 @@ impl K3sManager {
              --kube-apiserver-arg=enable-admission-plugins=NodeRestriction \
              --kube-controller-manager-arg=concurrent-deployment-syncs=1",
             docker_endpoint = docker_endpoint,
-            flannel_backend = flannel_backend,
             node = config.node_name(),
             cluster_cidr = config.cluster_cidr(),
             service_cidr = config.service_cidr(),
@@ -392,9 +380,10 @@ impl K3sManager {
             self.check_limits(self.write_cgroup_limits().await)?;
             self.report_limits(&output_tx).await;
 
-            // Verify the proxy, and install it if the upload above did not
+            // The helpers the entrypoint waits for. Verify the proxy, and install it if the upload above did not
             // land: the entrypoint waits for it, so the API would time out
             // instead. A no-op when the expected version is already there.
+            ensure_net(&self.docker, &self.config.container_name).await?;
             if docker_host_tcp_url().is_none() {
                 self.install_criproxy()
                     .await
@@ -580,12 +569,10 @@ impl K3sManager {
             "/bin/sh".to_string(),
             "-c".to_string(),
             format!(
-                "nsenter --mount=/proc/1/ns/mnt modprobe br_netfilter 2>/dev/null || true && \
-                 sysctl -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true && \
-                 mkdir -p /run/k3s {cgroup_path} && \
+                "mkdir -p /run/k3s {cgroup_path} && \
                  {prologue}{server}",
                 cgroup_path = self.config.cgroup_root_path(),
-                prologue = Self::server_prologue(&self.config, &docker_root, use_proxy),
+                prologue = Self::server_prologue(&self.config, use_proxy),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
             ),
         ];
@@ -674,24 +661,13 @@ impl K3sManager {
         }
         self.report_limits(output_tx).await;
 
-        // The container's entrypoint blocks until this lands, so it has to be
-        // uploaded before anything waits on the API.
+        // The container's entrypoint blocks until these land, so they have to
+        // be uploaded before anything waits on the API.
+        if let Err(e) = ensure_net(&self.docker, &self.config.container_name).await {
+            self.discard_container().await;
+            return Err(e);
+        }
         if use_proxy {
-            // k3s is still waiting for the proxy, so the manifest is in place
-            // before it scans the auto-deploy directory. A snapshot carries it.
-            if let Err(e) = self
-                .docker
-                .copy_to_container(
-                    &self.config.container_name,
-                    crate::cluster::cilium::MANIFEST_PATH,
-                    crate::cluster::cilium::helm_chart(&self.config, &docker_root).as_bytes(),
-                    Self::RANCHER_DATA_PATH,
-                )
-                .await
-            {
-                self.discard_container().await;
-                return Err(e).context("Failed to install the Cilium manifest");
-            }
             let _ = output_tx
                 .send(OutputLine::info("Installing CRI filtering proxy..."))
                 .await;
@@ -1108,7 +1084,8 @@ impl K3sManager {
 
     /// Shell script that releases the cluster state left in the host mount
     /// namespace: lazily unmount everything this cluster's k3s mounted under
-    /// Docker's data root, then delete its kubelet and Cilium state directories
+    /// Docker's data root, then delete its kubelet state directory and, for
+    /// clusters from when k3dev ran Cilium, that agent's
     /// (they live on the host filesystem, not in a volume, so removing volumes
     /// does not clear them), and release its bpffs mount with the eBPF maps
     /// pinned there. That mount lives outside the data root, in the host mount

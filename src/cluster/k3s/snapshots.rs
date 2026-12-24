@@ -81,8 +81,8 @@ impl K3sManager {
         hasher.update(b"--docker");
         hasher.update(b"--disable=metrics-server");
         hasher.update(b"--disable=servicelb");
-        // A snapshot carries the Cilium manifest it was created with
-        hasher.update(crate::cluster::cilium::helm_chart(config, docker_root).as_bytes());
+        // A snapshot carries the pods, and so the network, it was created with
+        hasher.update(crate::cluster::network::prologue(config).as_bytes());
         let result = hasher.finalize();
         result[..4].iter().map(|b| format!("{:02x}", b)).collect()
     }
@@ -296,14 +296,12 @@ impl K3sManager {
                    cp -a /snapshot-data/pv/. {pv}/ 2>/dev/null || true && \
                    echo 'Cluster state restored'; \
                  fi && \
-                 nsenter --mount=/proc/1/ns/mnt modprobe br_netfilter 2>/dev/null || true && \
-                 sysctl -w net.bridge.bridge-nf-call-iptables=1 2>/dev/null || true && \
                  mkdir -p /run/k3s {cgroup_path} && \
                  {prologue}{server}",
                 rancher = Self::RANCHER_DATA_PATH,
                 pv = pv_storage_path,
                 cgroup_path = self.config.cgroup_root_path(),
-                prologue = Self::server_prologue(&self.config, &docker_root, use_proxy),
+                prologue = Self::server_prologue(&self.config, use_proxy),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
             ),
         ];
@@ -396,7 +394,11 @@ impl K3sManager {
         }
         self.report_limits(output_tx).await;
 
-        // The entrypoint blocks until this lands (see create_cluster)
+        // The entrypoint blocks until these land (see create_cluster)
+        if let Err(e) = super::ensure_net(&self.docker, &self.config.container_name).await {
+            self.discard_container().await;
+            return Err(e);
+        }
         if use_proxy {
             if let Err(e) = self.install_criproxy().await {
                 self.discard_container().await;

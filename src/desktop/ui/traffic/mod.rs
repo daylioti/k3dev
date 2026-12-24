@@ -21,8 +21,8 @@ use gpui::{
 };
 
 use crate::traffic::{
-    format_duration, format_per_sec, format_rate, BytesState, EdgeHealth, MapEdge, MapNode,
-    NodeKind, SourceStatus,
+    format_duration, format_per_sec, format_rate, EdgeHealth, MapEdge, MapNode, NodeKind,
+    SourceStatus,
 };
 
 use crate::desktop::app::{View, Workspace};
@@ -108,7 +108,7 @@ fn in_namespace(node: &MapNode) -> bool {
 /// Stroke width: thicker for busier pairs, on a log scale so one hot path
 /// doesn't drown the rest
 fn stroke_width(e: &MapEdge) -> f32 {
-    let busy = e.conn_rate + e.bytes_rate.unwrap_or(0.0) / 16_384.0;
+    let busy = e.request_rate + e.bytes_rate / 16_384.0;
     1.5 + ((1.0 + busy).ln() as f32).min(4.0)
 }
 
@@ -119,7 +119,8 @@ fn kind_badge(node: &MapNode, members: usize) -> &'static str {
     match node.kind {
         NodeKind::Outside => "↗",
         NodeKind::Host => "⌂",
-        NodeKind::Other => "?",
+        NodeKind::Service => "SVC",
+        NodeKind::Gone => "?",
         NodeKind::Pod => "P",
         NodeKind::Workload => match node.kind_label.as_str() {
             "Deployment" => "D",
@@ -144,7 +145,8 @@ fn subtitle(node: &MapNode, members: usize) -> String {
         NodeKind::Workload | NodeKind::Pod => format!("{} · {}", node.kind_label, node.namespace),
         NodeKind::Host => "kubelet · API server · host network".into(),
         NodeKind::Outside => "outside the cluster".into(),
-        NodeKind::Other => "pod gone or unknown".into(),
+        NodeKind::Service => format!("Service · {} · no ready pods", node.namespace),
+        NodeKind::Gone => "deleted, or never started".into(),
     }
 }
 
@@ -157,28 +159,27 @@ fn via(e: &MapEdge) -> String {
     }
 }
 
-/// New connections per second and the median response; for pairs that only
-/// reuse long-lived connections, the throughput, which is what moves there.
+/// Requests per second and the median response; the throughput for pairs
+/// that only stream. Connection attempts nobody answered have neither.
 /// `compact` for the labels on the curves.
 fn chip_text(e: &MapEdge, compact: bool) -> String {
     if !e.is_active() {
         return format!("idle {}", short_age(e.idle.as_secs()));
     }
-    match (e.response, e.bytes_rate) {
-        (Some(r), _) if compact => format!(
+    match e.response {
+        Some(r) if compact => format!(
             "{} {}",
-            format_per_sec(e.conn_rate),
+            format_per_sec(e.request_rate),
             format_duration(r.p50).replace(' ', "")
         ),
-        (Some(r), _) => format!(
+        Some(r) => format!(
             "{} · {}",
-            format_per_sec(e.conn_rate),
+            format_per_sec(e.request_rate),
             format_duration(r.p50)
         ),
-        (None, Some(bytes)) if e.only_long_lived() && bytes > 0.0 => format_rate(bytes),
-        // Open, but nothing new and nothing moving: say what it is, not "0"
-        (None, _) if e.only_long_lived() => "keep-alive".to_string(),
-        (None, _) => format_per_sec(e.conn_rate),
+        None if e.unanswered > 0 => "no answer".into(),
+        None if e.request_rate == 0.0 && e.bytes_rate > 0.0 => format_rate(e.bytes_rate),
+        None => format_per_sec(e.request_rate),
     }
 }
 
@@ -879,7 +880,7 @@ fn build(
         hits.curves.push((i, curve.samples(20), width));
         if dots && e.is_active() && !faded {
             // Spaced closer the busier the pair
-            let busy = e.conn_rate + e.bytes_rate.unwrap_or(0.0) / 16_384.0;
+            let busy = e.request_rate + e.bytes_rate / 16_384.0;
             let spacing = (150.0 / (1.0 + 0.7 * (1.0 + busy).ln() as f32)).clamp(34.0, 150.0);
             let color = with_alpha(mix(health_color(health), gpui::rgb(0xffffff), 0.45), 0.95);
             lanes.extend(dots::Lane::new(
@@ -905,9 +906,9 @@ fn build(
     let mut worst = vec![EdgeHealth::Idle; n];
     for e in &map.edges {
         if e.from == e.to {
-            inside[e.to] = Some(e.conn_rate);
+            inside[e.to] = Some(e.request_rate);
         } else {
-            inbound[e.to] += e.conn_rate;
+            inbound[e.to] += e.request_rate;
             worst[e.to] = worst[e.to].max(e.health());
         }
     }
@@ -946,7 +947,7 @@ fn build(
         let (ea, eb) = (&map.edges[a], &map.edges[b]);
         (must(b), eb.health())
             .cmp(&(must(a), ea.health()))
-            .then(eb.conn_rate.total_cmp(&ea.conn_rate))
+            .then(eb.request_rate.total_cmp(&ea.request_rate))
     });
     let wishes: Vec<LabelWish> = wish_order
         .iter()
@@ -1232,19 +1233,15 @@ impl Workspace {
     fn traffic_empty_state(&self) -> Div {
         match &self.traffic.status {
             SourceStatus::Connecting => empty_state(
-                "Connecting to the Cilium agent…",
-                "Flows are read from Hubble inside the agent pod.",
+                "Starting the traffic watcher…",
+                "It reads packet headers inside the cluster while this view is open.",
             ),
-            SourceStatus::WaitingForAgent => empty_state(
-                "Waiting for the Cilium agent",
-                "The agent pod is not running yet; the map starts as soon as it is.",
+            SourceStatus::OtherNetwork => empty_state(
+                "This cluster runs an older pod network",
+                "It was created by an older k3dev version: delete the cluster and \
+                 start it again to get the service map.",
             ),
-            SourceStatus::NoCilium => empty_state(
-                "This cluster has no Cilium agent",
-                "Nothing records its flows. Clusters created by older k3dev versions \
-                 run flannel: delete the cluster and start it again to get the service map.",
-            ),
-            SourceStatus::Error(e) => empty_state("Lost the flow stream, retrying", e.clone()),
+            SourceStatus::Error(e) => empty_state("Lost the traffic watcher, retrying", e.clone()),
             SourceStatus::Streaming if self.traffic.has_any_traffic() => empty_state(
                 "Only node traffic so far",
                 "Kubelet probes and API server calls are hidden. Show them from the toolbar.",
@@ -1263,11 +1260,11 @@ impl Workspace {
     ) -> impl IntoElement {
         let (status, color) = match &self.traffic.status {
             SourceStatus::Streaming => (
-                format!("Live · {} flows", self.traffic.map.flows),
+                format!("Live · {} requests", self.traffic.map.requests),
                 theme::green(),
             ),
             SourceStatus::Error(_) => ("Reconnecting".to_string(), theme::red()),
-            SourceStatus::NoCilium => ("No Cilium".to_string(), theme::text_faint()),
+            SourceStatus::OtherNetwork => ("Not available".to_string(), theme::text_faint()),
             _ => ("Connecting".to_string(), theme::yellow()),
         };
         let host_label = if self.traffic.show_host {
@@ -1364,14 +1361,6 @@ impl Workspace {
                     .child(status),
             )
             .child(search)
-            .when(self.traffic.map.bytes == BytesState::NotCounted, |row| {
-                row.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme::yellow())
-                        .child("Byte counters off: recreate the cluster for throughput"),
-                )
-            })
             .child(div().flex_1())
             .child(
                 button("traffic-motion", motion_label, ButtonKind::Ghost, true).on_click(
@@ -1641,7 +1630,7 @@ impl Workspace {
             .child(legend_line(
                 theme::red(),
                 false,
-                "Errors: resets or dropped packets",
+                "Errors: resets or no answer",
             ))
             .child(legend_line(theme::text_faint(), true, "Idle for 10 s"))
             .child(

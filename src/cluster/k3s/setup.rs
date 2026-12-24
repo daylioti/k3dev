@@ -335,28 +335,6 @@ impl K3sManager {
             .send(OutputLine::info("Waiting for cluster components..."))
             .await;
 
-        // No pod gets an address before the CNI agent is up, and a fresh
-        // cluster pulls its images first, so this outlasts the waits below.
-        if super::docker_host_tcp_url().is_none() {
-            let _ = output_tx
-                .send(OutputLine::info("Waiting for Cilium (pod network)..."))
-                .await;
-            let mut kube_ops =
-                KubeOps::with_context(self.config.kubeconfig.clone(), self.config.context.clone());
-            if !matches!(
-                kube_ops
-                    .wait_for_daemonset_ready("cilium", "kube-system", 300)
-                    .await,
-                Ok(true)
-            ) {
-                let _ = output_tx
-                    .send(OutputLine::warning(
-                        "Cilium not ready after 300s, continuing...",
-                    ))
-                    .await;
-            }
-        }
-
         // Wait for core deployments in parallel for faster startup
         // Note: metrics-server and servicelb are disabled
         // We create separate KubeOps instances to avoid borrow checker issues
@@ -464,4 +442,44 @@ pub(crate) async fn ensure_agent(docker: &DockerManager, container: &str) -> Res
         .copy_to_container(container, "k3dev-agent", AGENT_BINARY, "/usr/local/bin")
         .await
         .context("Failed to install k3dev-agent")
+}
+
+/// Install the embedded k3dev-net in `container` unless the one there is
+/// already this build's. Cluster start and the service map both need it.
+pub(crate) async fn ensure_net(docker: &DockerManager, container: &str) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    const NET_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-net-x86_64");
+
+    #[cfg(target_arch = "aarch64")]
+    const NET_BINARY: &[u8] = include_bytes!("../../../assets/k3dev-net-aarch64");
+
+    const PATH: &str = "/usr/local/bin/k3dev-net";
+    let expected = format!("k3dev-net {}", K3sManager::NET_VERSION);
+    let installed = || async {
+        docker
+            .exec_in_container(container, &[PATH, "--version"])
+            .await
+            .is_ok_and(|out| out.trim() == expected)
+    };
+    if installed().await {
+        return Ok(());
+    }
+
+    // The upstream k3s image doesn't have the directory
+    let _ = docker
+        .exec_in_container(container, &["mkdir", "-p", "/usr/local/bin"])
+        .await;
+    tracing::info!(name = "k3dev-net", "uploading binary to container");
+    docker
+        .copy_to_container(container, "k3dev-net", NET_BINARY, "/usr/local/bin")
+        .await
+        .context("Failed to install k3dev-net")?;
+    // The entrypoint waits for it, so a build placeholder or a binary for
+    // another architecture would otherwise surface as an API timeout
+    anyhow::ensure!(
+        installed().await,
+        "The installed k3dev-net doesn't run (built without its Linux helpers, \
+         or for another architecture)"
+    );
+    Ok(())
 }

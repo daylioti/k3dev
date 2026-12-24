@@ -100,8 +100,10 @@ impl GroupKey {
         match node.kind {
             NodeKind::Outside => Self::Outside,
             NodeKind::Host => Self::Host,
-            NodeKind::Other => Self::Unknown,
-            NodeKind::Workload | NodeKind::Pod => Self::Namespace(node.namespace.clone()),
+            NodeKind::Gone => Self::Unknown,
+            NodeKind::Workload | NodeKind::Pod | NodeKind::Service => {
+                Self::Namespace(node.namespace.clone())
+            }
         }
     }
 
@@ -658,13 +660,12 @@ mod tests {
             to,
             ports: Vec::new(),
             services: Vec::new(),
-            conn_rate: 1.0,
-            bytes_rate: None,
+            request_rate: 1.0,
+            bytes_rate: 0.0,
             response: None,
             connect: None,
             resets: 0,
-            drops: 0,
-            drop_reason: None,
+            unanswered: 0,
             opened_recent: 1,
             total_connections: 1,
             total_bytes: 0,

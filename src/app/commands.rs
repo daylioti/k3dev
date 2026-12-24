@@ -568,7 +568,7 @@ impl App {
         });
     }
 
-    /// Open the service map and start streaming flows from the Cilium agent
+    /// Open the service map and start watching the cluster's traffic
     pub(super) fn open_service_map(&mut self) {
         if self.cluster_status != ClusterStatus::Running {
             self.output
@@ -587,7 +587,7 @@ impl App {
         let client = self.k8s_client.clone();
         let kubeconfig = self.cluster_config.kubeconfig.clone();
         let context = self.cluster_config.context.clone();
-        let bpf_root = self.cluster_config.cilium_bpf_root();
+        let config = Arc::clone(&self.cluster_config);
         tokio::spawn(async move {
             let client = match client {
                 Some(c) => c,
@@ -606,7 +606,7 @@ impl App {
                 },
             };
             // Ends when the stream is cancelled and drops its sender
-            let mut updates = crate::traffic::spawn(client.client().clone(), bpf_root, cancel);
+            let mut updates = crate::traffic::spawn(client.client().clone(), config, cancel);
             while let Some(update) = updates.recv().await {
                 if tx
                     .send(AppMessage::ServiceMapUpdate(generation, update))
@@ -619,7 +619,7 @@ impl App {
         });
     }
 
-    /// Close the service map and stop its flow stream
+    /// Close the service map and stop its traffic stream
     pub(super) fn close_service_map(&mut self) {
         if let Some(cancel) = self.service_map_cancel.take() {
             cancel.cancel();

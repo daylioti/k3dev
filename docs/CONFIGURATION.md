@@ -249,7 +249,7 @@ infrastructure:
   limits.
 
 Needs cgroup v2. With memory below about 1 GiB, k3s and the system pods
-(Cilium, CoreDNS, Traefik) may not come up, and start warns about it.
+(CoreDNS, Traefik) may not come up, and start warns about it.
 
 A cluster container created before limits existed runs k3s outside the
 cluster's cgroup. Its pods are still limited, and start warns that k3s isn't.

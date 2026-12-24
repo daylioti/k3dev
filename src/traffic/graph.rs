@@ -1,43 +1,22 @@
-//! Folding flow events and conntrack counters into a service map.
+//! Folding the watcher's samples into a service map.
 //!
-//! Every event is oriented client → server (Cilium marks replies), so both
-//! directions of a connection land on one connection record and one edge.
-//! An edge joins two map nodes: workloads (a pod's owning Deployment,
-//! StatefulSet…), bare pods, the node itself, or the outside world.
+//! The watcher reports pairs of pods; the map joins workloads (a pod's owning
+//! Deployment, StatefulSet…), bare pods, the node itself and the world
+//! outside. Pods of one workload share a node, so their pairs add up.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use super::conntrack::{CtDir, CtEntry};
-use super::hubble::{Addr, Endpoint, FlowEvent, Proto, Verdict};
+use super::watch::{Addr, End, Proto, Sample};
 
-/// Rates (connections/s, bytes/s) cover this much recent time.
+/// Rates (requests/s, bytes/s) cover this much recent time.
 pub const RATE_WINDOW: Duration = Duration::from_secs(10);
 /// Latencies and error counts cover this much recent time.
 pub const LATENCY_WINDOW: Duration = Duration::from_secs(60);
 /// An edge with no traffic for this long leaves the map.
 const EDGE_RETENTION: Duration = Duration::from_secs(15 * 60);
-/// A connection is forgotten this long after its last event…
-const CONN_IDLE: Duration = Duration::from_secs(120);
-/// …or this long after it closed.
-const CONN_CLOSED: Duration = Duration::from_secs(15);
-/// Upper bound on tracked connections; the stalest go first.
-const MAX_CONNS: usize = 50_000;
-/// Upper bound on samples kept per series of one edge.
+/// Upper bound on timings kept per series of one edge.
 const MAX_SAMPLES: usize = 4096;
-/// Cilium re-reports a busy flow every `monitorInterval` (5s). A UDP "answer"
-/// slower than that is two unrelated reports, not a measured reply.
-const UDP_MAX_ANSWER: Duration = Duration::from_secs(5);
-
-// Cilium's reserved security identities
-const IDENTITY_HOST: u32 = 1;
-const IDENTITY_WORLD: u32 = 2;
-const IDENTITY_REMOTE_NODE: u32 = 6;
-const IDENTITY_KUBE_APISERVER: u32 = 7;
-const IDENTITY_INGRESS: u32 = 8;
-const IDENTITY_WORLD_IPV4: u32 = 9;
-const IDENTITY_WORLD_IPV6: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NodeKind {
@@ -49,8 +28,10 @@ pub enum NodeKind {
     Workload,
     /// A pod no controller owns
     Pod,
-    /// A security identity no live pod carries (e.g. a deleted pod)
-    Other,
+    /// A Service nothing answered for: it has no ready pods
+    Service,
+    /// A pod address nobody holds (e.g. of a deleted pod)
+    Gone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,17 +52,6 @@ pub struct Latency {
     pub samples: usize,
 }
 
-/// Whether conntrack byte counters are available.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum BytesState {
-    /// No conntrack listing yet
-    #[default]
-    Waiting,
-    Counted,
-    /// The datapath runs without `bpf.ctAccounting`: every counter reads zero
-    NotCounted,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EdgeHealth {
     /// Nothing within the rate window
@@ -89,7 +59,7 @@ pub enum EdgeHealth {
     Ok,
     /// Slow answers (p95 response at or above `SLOW_RESPONSE`)
     Slow,
-    /// Dropped packets, or most connections ending in a reset
+    /// Connections nobody answered, or most of them ending in a reset
     Failing,
 }
 
@@ -105,20 +75,20 @@ pub struct MapEdge {
     pub ports: Vec<String>,
     /// Services the client dialled, "name.namespace"
     pub services: Vec<String>,
-    /// New TCP connections or UDP exchanges per second
-    pub conn_rate: f64,
-    /// Bytes per second, both directions; `None` while not counted
-    pub bytes_rate: Option<f64>,
-    /// First request packet → first response packet, per connection
+    /// Requests per second: each time the client sent something and the
+    /// server's turn came, on new and on reused connections alike
+    pub request_rate: f64,
+    /// Bytes per second, both directions
+    pub bytes_rate: f64,
+    /// First packet of a request → first packet of its answer
     pub response: Option<Latency>,
     /// SYN → SYN-ACK
     pub connect: Option<Latency>,
     /// Connections reset within the latency window
     pub resets: u64,
-    /// Packets dropped within the latency window
-    pub drops: u64,
-    pub drop_reason: Option<String>,
-    /// Opened within the rate/latency windows, for comparing against errors
+    /// Connection attempts nobody answered within the latency window
+    pub unanswered: u64,
+    /// Opened within the latency window, for comparing against resets
     pub opened_recent: u64,
     pub total_connections: u64,
     pub total_bytes: u64,
@@ -131,15 +101,9 @@ impl MapEdge {
         self.idle < RATE_WINDOW
     }
 
-    /// Busy, but only over connections opened before the latency window.
-    /// Timings come from a connection's first exchange, so pairs that reuse
-    /// pooled (keep-alive) connections have none.
-    pub fn only_long_lived(&self) -> bool {
-        self.is_active() && self.opened_recent == 0
-    }
-
     pub fn health(&self) -> EdgeHealth {
-        if self.drops > 0 || (self.resets > 0 && self.resets * 2 >= self.opened_recent.max(1)) {
+        if self.unanswered > 0 || (self.resets > 0 && self.resets * 2 >= self.opened_recent.max(1))
+        {
             EdgeHealth::Failing
         } else if self.response.is_some_and(|r| r.p95 >= SLOW_RESPONSE) {
             EdgeHealth::Slow
@@ -155,9 +119,8 @@ impl MapEdge {
 pub struct ServiceMap {
     pub nodes: Vec<MapNode>,
     pub edges: Vec<MapEdge>,
-    /// Flow events folded in so far
-    pub flows: u64,
-    pub bytes: BytesState,
+    /// Requests seen so far
+    pub requests: u64,
 }
 
 impl ServiceMap {
@@ -180,8 +143,7 @@ impl ServiceMap {
     }
 
     /// The map without edges to or from the node itself. Kubelet probes and
-    /// host-network pods (the API server, Cilium) tie the node to nearly every
-    /// workload, which buries the traffic between services.
+    /// the API server tie the node to nearly every workload, which buries the traffic between services.
     pub fn without_host(&self) -> ServiceMap {
         let is_host = |i: usize| self.nodes[i].kind == NodeKind::Host;
         let kept: Vec<&MapEdge> = self
@@ -212,8 +174,7 @@ impl ServiceMap {
         ServiceMap {
             nodes,
             edges,
-            flows: self.flows,
-            bytes: self.bytes,
+            requests: self.requests,
         }
     }
 
@@ -225,37 +186,34 @@ impl ServiceMap {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ConnKey {
-    proto: Proto,
-    client: Addr,
-    server: Addr,
-}
-
 type EdgeKey = (String, String);
 
-struct Conn {
-    edge: EdgeKey,
-    last_ns: i64,
-    syn_ns: Option<i64>,
-    synack_seen: bool,
-    request_ns: Option<i64>,
-    answered: bool,
-    closed_ns: Option<i64>,
-    reset: bool,
-}
+/// Counts by the time they were reported
+#[derive(Default)]
+struct Counts(VecDeque<(i64, u64)>);
 
-impl Conn {
-    fn new(edge: EdgeKey, t: i64) -> Self {
-        Self {
-            edge,
-            last_ns: t,
-            syn_ns: None,
-            synack_seen: false,
-            request_ns: None,
-            answered: false,
-            closed_ns: None,
-            reset: false,
+impl Counts {
+    fn add(&mut self, t: i64, n: u64) {
+        match self.0.back_mut() {
+            _ if n == 0 => {}
+            // Several pairs of pods share an edge
+            Some((last, count)) if *last == t => *count += n,
+            _ => self.0.push_back((t, n)),
+        }
+    }
+
+    /// Total reported after `from`
+    fn since(&self, from: i64) -> u64 {
+        self.0
+            .iter()
+            .filter(|(t, _)| *t > from)
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    fn expire(&mut self, before: i64) {
+        while self.0.front().is_some_and(|(t, _)| *t < before) {
+            self.0.pop_front();
         }
     }
 }
@@ -264,106 +222,97 @@ impl Conn {
 struct EdgeAcc {
     ports: BTreeSet<(u16, Proto)>,
     services: BTreeSet<String>,
-    opened: VecDeque<i64>,
-    bytes: VecDeque<(i64, u64)>,
-    response: VecDeque<(i64, i64)>,
-    connect: VecDeque<(i64, i64)>,
-    resets: VecDeque<i64>,
-    drops: VecDeque<i64>,
-    drop_reason: Option<String>,
+    opened: Counts,
+    requests: Counts,
+    resets: Counts,
+    unanswered: Counts,
+    bytes: Counts,
+    /// (reported at, nanoseconds)
+    response: VecDeque<(i64, u64)>,
+    connect: VecDeque<(i64, u64)>,
     total_connections: u64,
     total_bytes: u64,
     last_ns: i64,
-}
-
-impl EdgeAcc {
-    fn open(&mut self, t: i64) {
-        push(&mut self.opened, t);
-        self.total_connections += 1;
-    }
-}
-
-fn push<T>(queue: &mut VecDeque<T>, value: T) {
-    if queue.len() >= MAX_SAMPLES {
-        queue.pop_front();
-    }
-    queue.push_back(value);
 }
 
 fn nanos(d: Duration) -> i64 {
     d.as_nanos() as i64
 }
 
-/// The map node an endpoint belongs to.
-fn describe(ep: &Endpoint) -> MapNode {
-    if !ep.pod.is_empty() {
-        return match &ep.workload {
-            Some((kind, name)) => MapNode {
-                id: format!("{}/{}/{}", ep.namespace, kind, name),
-                name: name.clone(),
-                namespace: ep.namespace.clone(),
-                kind: NodeKind::Workload,
-                kind_label: kind.clone(),
-            },
-            None => MapNode {
-                id: format!("{}/Pod/{}", ep.namespace, ep.pod),
-                name: ep.pod.clone(),
-                namespace: ep.namespace.clone(),
-                kind: NodeKind::Pod,
-                kind_label: "Pod".into(),
-            },
+fn add_timings(series: &mut VecDeque<(i64, u64)>, t: i64, values: &[u64]) {
+    series.extend(values.iter().map(|v| (t, *v)));
+    let excess = series.len().saturating_sub(MAX_SAMPLES);
+    series.drain(..excess);
+}
+
+/// Names from the Kubernetes API, for what the watcher only knows by address
+/// or pod name.
+#[derive(Default)]
+pub struct Names {
+    /// (namespace, pod) → owning (kind, name)
+    pub owners: HashMap<(String, String), (String, String)>,
+    /// Service address → "name.namespace"
+    pub services: HashMap<Addr, String>,
+}
+
+impl Names {
+    /// The map node an end of a pair belongs to
+    fn describe(&self, end: &End, port: u16) -> MapNode {
+        let reserved = |id: &str, name: &str, kind: NodeKind, label: &str| MapNode {
+            id: format!("reserved:{}", id),
+            name: name.into(),
+            namespace: String::new(),
+            kind,
+            kind_label: label.into(),
         };
-    }
-    let (id, name, kind, label) = match ep.identity {
-        IDENTITY_WORLD | IDENTITY_WORLD_IPV4 | IDENTITY_WORLD_IPV6 | IDENTITY_INGRESS => (
-            "reserved:world".to_string(),
-            "outside".to_string(),
-            NodeKind::Outside,
-            "External",
-        ),
-        IDENTITY_HOST | IDENTITY_KUBE_APISERVER | IDENTITY_REMOTE_NODE => (
-            "reserved:host".to_string(),
-            "node".to_string(),
-            NodeKind::Host,
-            "Host",
-        ),
-        other => (
-            format!("identity:{}", other),
-            format!("identity {}", other),
-            NodeKind::Other,
-            "Unknown",
-        ),
-    };
-    MapNode {
-        id,
-        name,
-        namespace: ep.namespace.clone(),
-        kind,
-        kind_label: label.into(),
+        match end {
+            End::Pod { namespace, name } => {
+                let owner = self.owners.get(&(namespace.clone(), name.clone()));
+                let (kind, owner) = match owner {
+                    Some((kind, owner)) => (kind.as_str(), owner),
+                    None => ("Pod", name),
+                };
+                MapNode {
+                    id: format!("{}/{}/{}", namespace, kind, owner),
+                    name: owner.clone(),
+                    namespace: namespace.clone(),
+                    kind: if kind == "Pod" {
+                        NodeKind::Pod
+                    } else {
+                        NodeKind::Workload
+                    },
+                    kind_label: kind.to_string(),
+                }
+            }
+            End::Node => reserved("host", "node", NodeKind::Host, "Host"),
+            End::Gone => reserved("gone", "gone pod", NodeKind::Gone, "Unknown"),
+            End::Ip(ip) => match self.services.get(&Addr { ip: *ip, port }) {
+                Some(service) => {
+                    let (name, namespace) = service.split_once('.').unwrap_or((service, ""));
+                    MapNode {
+                        id: format!("{}/Service/{}", namespace, name),
+                        name: name.to_string(),
+                        namespace: namespace.to_string(),
+                        kind: NodeKind::Service,
+                        kind_label: "Service".into(),
+                    }
+                }
+                None => reserved("world", "outside", NodeKind::Outside, "External"),
+            },
+        }
     }
 }
 
-/// Accumulated state behind the map. Times are Unix nanoseconds on the
-/// cluster's clock; callers pass "now" so this stays deterministic.
+/// Accumulated state behind the map. Times are the watcher's, in Unix
+/// nanoseconds.
 #[derive(Default)]
 pub struct TrafficGraph {
     nodes: HashMap<String, MapNode>,
-    /// Pod IPs from flows, to place conntrack entries of connections whose
-    /// flow events were not seen (opened before the stream started)
-    pod_ips: HashMap<Ipv4Addr, String>,
-    conns: HashMap<ConnKey, Conn>,
     edges: HashMap<EdgeKey, EdgeAcc>,
-    /// Service address → "name.namespace"
-    services: HashMap<Addr, String>,
-    /// Cilium's Service id → the Service address, from conntrack
-    rev_nat: HashMap<u16, Addr>,
-    /// Bytes per connection in the last conntrack listing
-    ct_bytes: Option<HashMap<ConnKey, u64>>,
-    /// When the recent conntrack listings were taken, oldest first
-    ct_listings: VecDeque<i64>,
-    bytes: BytesState,
-    first_flow_ns: Option<i64>,
-    flows: u64,
+    /// First sample of the current stream
+    since: Option<i64>,
+    now: i64,
+    requests: u64,
 }
 
 impl TrafficGraph {
@@ -371,280 +320,86 @@ impl TrafficGraph {
         Self::default()
     }
 
-    pub fn set_services(&mut self, services: HashMap<Addr, String>) {
-        self.services = services;
+    /// A new watcher took over; nothing was counted in between.
+    pub fn restart(&mut self) {
+        self.since = None;
     }
 
-    fn learn(&mut self, ep: &Endpoint, ip: Ipv4Addr) -> String {
-        let node = describe(ep);
-        let id = node.id.clone();
-        // Only pod IPs are stable enough to place conntrack entries by: the
-        // node's own address shows up as both "node" and "outside" (NodePort
-        // traffic is masqueraded to it)
-        if matches!(node.kind, NodeKind::Workload | NodeKind::Pod) {
-            self.pod_ips.insert(ip, id.clone());
-        }
-        self.nodes.entry(id.clone()).or_insert(node);
-        id
-    }
+    pub fn ingest(&mut self, sample: &Sample, names: &Names) {
+        let t = sample.t;
+        self.now = t;
+        self.since.get_or_insert(t);
 
-    pub fn ingest(&mut self, f: &FlowEvent) {
-        self.flows += 1;
-        let t = f.time_ns;
-        if self.first_flow_ns.is_none_or(|first| t < first) {
-            self.first_flow_ns = Some(t);
-        }
-
-        let (client_ep, server_ep, client, server) = if f.is_reply {
-            (&f.dst_ep, &f.src_ep, f.dst, f.src)
-        } else {
-            (&f.src_ep, &f.dst_ep, f.src, f.dst)
-        };
-        let edge_key = (
-            self.learn(client_ep, client.ip),
-            self.learn(server_ep, server.ip),
-        );
-
-        if f.verdict == Verdict::Dropped {
-            let edge = self.edges.entry(edge_key).or_default();
-            edge.last_ns = edge.last_ns.max(t);
-            edge.ports.insert((server.port, f.proto));
-            push(&mut edge.drops, t);
-            if f.drop_reason.is_some() {
-                edge.drop_reason = f.drop_reason.clone();
+        for pair in &sample.pairs {
+            let from = names.describe(&pair.from, pair.port);
+            let to = names.describe(&pair.to, pair.port);
+            let key = (from.id.clone(), to.id.clone());
+            for node in [from, to] {
+                self.nodes.entry(node.id.clone()).or_insert(node);
             }
-            return;
-        }
-
-        let key = ConnKey {
-            proto: f.proto,
-            client,
-            server,
-        };
-        let opening = f.proto == Proto::Tcp && !f.is_reply && f.flags.syn && !f.flags.ack;
-        let conn = self
-            .conns
-            .entry(key)
-            .or_insert_with(|| Conn::new(edge_key.clone(), t));
-        if opening && (conn.closed_ns.is_some() || conn.edge != edge_key) {
-            // A SYN on a closed (or re-addressed) connection is the port being reused
-            *conn = Conn::new(edge_key, t);
-        } else if !f.is_reply && conn.edge != edge_key {
-            // The node's own address can carry a different identity in each
-            // direction (outside on the way in, the node on the way back), so
-            // the request direction names the client
-            conn.edge = edge_key;
-        }
-        conn.last_ns = conn.last_ns.max(t);
-
-        let edge = self.edges.entry(conn.edge.clone()).or_default();
-        edge.last_ns = edge.last_ns.max(t);
-        edge.ports.insert((server.port, f.proto));
-
-        match f.proto {
-            Proto::Tcp => {
-                let flags = f.flags;
-                if opening && conn.syn_ns.is_none() {
-                    conn.syn_ns = Some(t);
-                    edge.open(t);
-                }
-                if f.is_reply && flags.syn && flags.ack && !conn.synack_seen {
-                    conn.synack_seen = true;
-                    if let Some(syn) = conn.syn_ns {
-                        if t >= syn {
-                            push(&mut edge.connect, (t, t - syn));
-                        }
-                    }
-                }
-                // Only on connections seen from their SYN: a connection met
-                // mid-stream reports PSH on periodic updates, not on the first
-                // request and answer
-                if flags.psh && conn.syn_ns.is_some() {
-                    if !f.is_reply {
-                        conn.request_ns.get_or_insert(t);
-                    } else if let Some(request) = conn.request_ns {
-                        if !conn.answered && t >= request {
-                            conn.answered = true;
-                            push(&mut edge.response, (t, t - request));
-                        }
-                    }
-                }
-                if flags.rst && !conn.reset {
-                    conn.reset = true;
-                    push(&mut edge.resets, t);
-                }
-                if (flags.rst || flags.fin) && conn.closed_ns.is_none() {
-                    conn.closed_ns = Some(t);
-                }
-            }
-            Proto::Udp => {
-                if !f.is_reply {
-                    if conn.request_ns.is_none() {
-                        conn.request_ns = Some(t);
-                        edge.open(t);
-                    }
-                } else if let Some(request) = conn.request_ns {
-                    let wait = t - request;
-                    if !conn.answered && wait >= 0 && wait <= nanos(UDP_MAX_ANSWER) {
-                        conn.answered = true;
-                        push(&mut edge.response, (t, wait));
-                    }
-                }
-            }
-        }
-    }
-
-    /// Fold in one full conntrack listing taken at `now`.
-    pub fn apply_conntrack(&mut self, entries: &[CtEntry], now: i64) {
-        // Bytes and Service id per connection
-        let mut conns: HashMap<ConnKey, (u64, u16)> = HashMap::new();
-        for e in entries {
-            if e.dir == CtDir::Svc {
-                if e.rev_nat != 0 {
-                    self.rev_nat.insert(e.rev_nat, e.dst);
-                }
-                continue;
-            }
-            // IN and OUT entries of one connection carry the same counters;
-            // only the client's OUT entry names the Service
-            let key = ConnKey {
-                proto: e.proto,
-                client: e.src,
-                server: e.dst,
+            let edge = self.edges.entry(key).or_default();
+            edge.ports.insert((pair.port, pair.proto));
+            edge.services.extend(
+                pair.dialled
+                    .iter()
+                    .filter_map(|a| names.services.get(a))
+                    .cloned(),
+            );
+            edge.opened.add(t, pair.opened);
+            edge.requests.add(t, pair.requests);
+            edge.resets.add(t, pair.resets);
+            edge.unanswered.add(t, pair.unanswered);
+            edge.bytes.add(t, pair.bytes);
+            add_timings(&mut edge.response, t, &pair.response);
+            add_timings(&mut edge.connect, t, &pair.connect);
+            edge.total_connections += pair.opened;
+            edge.total_bytes += pair.bytes;
+            self.requests += pair.requests;
+            // A pair the kernel merely remembers talked before the map
+            // opened: show it, but not as busy
+            let seen = if pair.has_traffic() {
+                t
+            } else {
+                t - nanos(RATE_WINDOW)
             };
-            let conn = conns.entry(key).or_insert((0, 0));
-            conn.0 = conn.0.max(e.bytes);
-            if e.rev_nat != 0 {
-                conn.1 = e.rev_nat;
-            }
+            edge.last_ns = edge.last_ns.max(seen);
         }
-        let bytes: HashMap<ConnKey, u64> = conns.iter().map(|(k, (b, _))| (*k, *b)).collect();
-
-        if bytes.values().any(|b| *b > 0) {
-            self.bytes = BytesState::Counted;
-        } else if !bytes.is_empty() && self.bytes == BytesState::Waiting {
-            self.bytes = BytesState::NotCounted;
-        }
-
-        // The first listing is the baseline: bytes moved before it are not
-        // "recent", so only later growth counts
-        let previous = self.ct_bytes.take();
-        for (key, &(total, rev_nat)) in &conns {
-            let delta = match &previous {
-                None => 0,
-                Some(prev) => total.saturating_sub(prev.get(key).copied().unwrap_or(0)),
-            };
-            let service = self
-                .rev_nat
-                .get(&rev_nat)
-                .and_then(|vip| self.services.get(vip))
-                .cloned();
-            if delta == 0 && service.is_none() {
-                continue;
-            }
-            let Some(edge_key) = self.edge_of(key) else {
-                continue;
-            };
-            let edge = self.edges.entry(edge_key).or_default();
-            if let Some(service) = service {
-                edge.services.insert(service);
-            }
-            if delta > 0 {
-                // One sample per edge and listing, however many connections
-                match edge.bytes.back_mut() {
-                    Some((t, moved)) if *t == now => *moved += delta,
-                    _ => push(&mut edge.bytes, (now, delta)),
-                }
-                edge.total_bytes += delta;
-                edge.last_ns = edge.last_ns.max(now);
-                edge.ports.insert((key.server.port, key.proto));
-            }
-        }
-        self.ct_bytes = Some(bytes);
-        push(&mut self.ct_listings, now);
-        while self.ct_listings.len() > 64 {
-            self.ct_listings.pop_front();
-        }
+        self.expire();
     }
 
-    fn edge_of(&self, key: &ConnKey) -> Option<EdgeKey> {
-        if let Some(conn) = self.conns.get(key) {
-            return Some(conn.edge.clone());
-        }
-        let client = self.pod_ips.get(&key.client.ip)?;
-        let server = self.pod_ips.get(&key.server.ip)?;
-        Some((client.clone(), server.clone()))
-    }
-
-    fn expire(&mut self, now: i64) {
-        let latency_from = now - nanos(LATENCY_WINDOW);
+    fn expire(&mut self) {
+        let from = self.now - nanos(LATENCY_WINDOW);
         for edge in self.edges.values_mut() {
-            while edge.opened.front().is_some_and(|t| *t < latency_from) {
-                edge.opened.pop_front();
-            }
-            while edge.bytes.front().is_some_and(|(t, _)| *t < latency_from) {
-                edge.bytes.pop_front();
+            for counts in [
+                &mut edge.opened,
+                &mut edge.requests,
+                &mut edge.resets,
+                &mut edge.unanswered,
+                &mut edge.bytes,
+            ] {
+                counts.expire(from);
             }
             for series in [&mut edge.response, &mut edge.connect] {
-                while series.front().is_some_and(|(t, _)| *t < latency_from) {
-                    series.pop_front();
-                }
-            }
-            for series in [&mut edge.resets, &mut edge.drops] {
-                while series.front().is_some_and(|t| *t < latency_from) {
+                while series.front().is_some_and(|(t, _)| *t < from) {
                     series.pop_front();
                 }
             }
         }
-        let retention = nanos(EDGE_RETENTION);
-        self.edges.retain(|_, e| now - e.last_ns <= retention);
-
-        let (idle, closed) = (nanos(CONN_IDLE), nanos(CONN_CLOSED));
-        self.conns.retain(|_, c| match c.closed_ns {
-            Some(at) => now - at <= closed,
-            None => now - c.last_ns <= idle,
-        });
-        if self.conns.len() > MAX_CONNS {
-            let mut ages: Vec<i64> = self.conns.values().map(|c| c.last_ns).collect();
-            ages.sort_unstable();
-            let cutoff = ages[self.conns.len() - MAX_CONNS];
-            self.conns.retain(|_, c| c.last_ns >= cutoff);
-        }
+        let now = self.now;
+        self.edges
+            .retain(|_, e| now - e.last_ns <= nanos(EDGE_RETENTION));
     }
 
-    /// The map as of `now`: rates over `RATE_WINDOW`, latencies and errors
-    /// over `LATENCY_WINDOW`.
-    pub fn snapshot(&mut self, now: i64) -> ServiceMap {
-        self.expire(now);
+    /// The map as of the last sample: rates over `RATE_WINDOW`, latencies and
+    /// errors over `LATENCY_WINDOW`.
+    pub fn snapshot(&self) -> ServiceMap {
+        let now = self.now;
         let rate_from = now - nanos(RATE_WINDOW);
-        let latency_from = now - nanos(LATENCY_WINDOW);
-        // Right after the stream starts the windows are only partly covered
-        let covered = |since: Option<i64>| {
-            let span = since
-                .map_or(0, |s| now - s)
-                .clamp(nanos(Duration::from_secs(1)), nanos(RATE_WINDOW));
-            span as f64 / 1e9
-        };
-        let conn_window = covered(self.first_flow_ns);
-        // Bytes arrive per listing: divide by the whole listing intervals
-        // that end inside the window, so the listing period adds no jitter.
-        // A large table is listed less often than the window, so the latest
-        // interval stands in while it is recent. The first listing is a
-        // baseline without deltas.
-        let listings = &self.ct_listings;
-        let bytes_span = listings
-            .iter()
-            .position(|t| *t >= rate_from)
-            .or_else(|| {
-                listings
-                    .back()
-                    .filter(|t| now - **t <= nanos(RATE_WINDOW) * 3)
-                    .map(|_| listings.len() - 1)
-            })
-            .map(|k| k.max(1))
-            .filter(|k| *k < listings.len())
-            .map(|k| (listings[k - 1], listings[listings.len() - 1]));
-
+        // Right after the stream starts the window is only partly covered
+        let covered = self
+            .since
+            .map_or(0, |s| now - s)
+            .clamp(nanos(Duration::from_secs(1)), nanos(RATE_WINDOW));
         let mut keys: Vec<&EdgeKey> = self.edges.keys().collect();
         keys.sort();
         let mut ids: Vec<&String> = keys.iter().flat_map(|(a, b)| [a, b]).collect();
@@ -663,36 +418,25 @@ impl TrafficGraph {
             .iter()
             .map(|key| {
                 let e = &self.edges[*key];
-                let opened = e.opened.iter().filter(|t| **t >= rate_from).count();
-                let mut ports: Vec<(u16, Proto)> = e.ports.iter().copied().collect();
-                ports.sort();
+                let rate =
+                    |counts: &Counts| counts.since(rate_from) as f64 / (covered as f64 / 1e9);
+                let recent = |counts: &Counts| counts.since(i64::MIN);
                 MapEdge {
                     from: index[&key.0],
                     to: index[&key.1],
-                    ports: ports
+                    ports: e
+                        .ports
                         .iter()
                         .map(|(port, proto)| format!("{}/{}", port, proto.as_str()))
                         .collect(),
                     services: e.services.iter().cloned().collect(),
-                    conn_rate: opened as f64 / conn_window,
-                    bytes_rate: (self.bytes == BytesState::Counted).then(|| {
-                        let Some((start, end)) = bytes_span else {
-                            return 0.0;
-                        };
-                        let moved: u64 = e
-                            .bytes
-                            .iter()
-                            .filter(|(t, _)| *t > start && *t <= end)
-                            .map(|(_, b)| *b)
-                            .sum();
-                        moved as f64 / ((end - start).max(1) as f64 / 1e9)
-                    }),
-                    response: latency(&e.response, latency_from),
-                    connect: latency(&e.connect, latency_from),
-                    resets: e.resets.len() as u64,
-                    drops: e.drops.len() as u64,
-                    drop_reason: e.drop_reason.clone(),
-                    opened_recent: e.opened.len() as u64,
+                    request_rate: rate(&e.requests),
+                    bytes_rate: rate(&e.bytes),
+                    response: latency(&e.response),
+                    connect: latency(&e.connect),
+                    resets: recent(&e.resets),
+                    unanswered: recent(&e.unanswered),
+                    opened_recent: recent(&e.opened),
                     total_connections: e.total_connections,
                     total_bytes: e.total_bytes,
                     idle: Duration::from_nanos((now - e.last_ns).max(0) as u64),
@@ -703,18 +447,13 @@ impl TrafficGraph {
         ServiceMap {
             nodes,
             edges,
-            flows: self.flows,
-            bytes: self.bytes,
+            requests: self.requests,
         }
     }
 }
 
-fn latency(samples: &VecDeque<(i64, i64)>, from: i64) -> Option<Latency> {
-    let mut values: Vec<i64> = samples
-        .iter()
-        .filter(|(t, _)| *t >= from)
-        .map(|(_, d)| *d)
-        .collect();
+fn latency(samples: &VecDeque<(i64, u64)>) -> Option<Latency> {
+    let mut values: Vec<u64> = samples.iter().map(|(_, d)| *d).collect();
     if values.is_empty() {
         return None;
     }
@@ -722,31 +461,69 @@ fn latency(samples: &VecDeque<(i64, i64)>, from: i64) -> Option<Latency> {
     let n = values.len();
     // Nearest-rank percentile
     let pick = |q: f64| values[((q * n as f64).ceil() as usize).clamp(1, n) - 1];
-    let duration = |ns: i64| Duration::from_nanos(ns.max(0) as u64);
     Some(Latency {
-        p50: duration(pick(0.50)),
-        p95: duration(pick(0.95)),
-        max: duration(values[n - 1]),
+        p50: Duration::from_nanos(pick(0.50)),
+        p95: Duration::from_nanos(pick(0.95)),
+        max: Duration::from_nanos(values[n - 1]),
         samples: n,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::conntrack;
-    use super::super::hubble::{fixtures::*, parse_line};
+    use super::super::watch::Pair;
     use super::*;
+    use std::net::Ipv4Addr;
 
     const SEC: i64 = 1_000_000_000;
+    const VIP: Addr = Addr {
+        ip: Ipv4Addr::new(10, 43, 0, 9),
+        port: 80,
+    };
 
-    fn ingest_all(graph: &mut TrafficGraph, lines: &[&str]) -> i64 {
-        let mut last = 0;
-        for line in lines {
-            let f = parse_line(line).unwrap();
-            last = f.time_ns;
-            graph.ingest(&f);
+    fn pod(name: &str) -> End {
+        End::Pod {
+            namespace: "demo".into(),
+            name: name.into(),
         }
-        last
+    }
+
+    fn names() -> Names {
+        let owned = |pod: &str, name: &str| {
+            (
+                ("demo".to_string(), pod.to_string()),
+                ("Deployment".to_string(), name.to_string()),
+            )
+        };
+        Names {
+            owners: HashMap::from([owned("web-1", "web"), owned("web-2", "web")]),
+            services: HashMap::from([(VIP, "web.demo".to_string())]),
+        }
+    }
+
+    fn pair(from: End, to: End) -> Pair {
+        Pair {
+            from,
+            to,
+            port: 80,
+            proto: Proto::Tcp,
+            dialled: Vec::new(),
+            opened: 0,
+            requests: 0,
+            resets: 0,
+            unanswered: 0,
+            bytes: 0,
+            connect: Vec::new(),
+            response: Vec::new(),
+        }
+    }
+
+    fn sample(t: i64, pairs: Vec<Pair>) -> Sample {
+        Sample {
+            t: t * SEC,
+            lost: 0,
+            pairs,
+        }
     }
 
     fn edge<'a>(map: &'a ServiceMap, from: &str, to: &str) -> &'a MapEdge {
@@ -757,279 +534,145 @@ mod tests {
     }
 
     #[test]
-    fn measures_handshake_and_first_response_of_a_connection() {
+    fn pods_of_a_workload_share_a_node_and_add_up() {
         let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[SYN, SYN_ACK, ACK, REQUEST, RESPONSE]);
-        let map = g.snapshot(t);
-
-        let e = edge(&map, "demo/Pod/probe", "demo/Deployment/nginx");
+        let to = |name: &str, took: u64| Pair {
+            dialled: vec![VIP],
+            opened: 1,
+            requests: 3,
+            connect: vec![20_000],
+            response: vec![took],
+            ..pair(pod("probe"), pod(name))
+        };
+        g.ingest(
+            &sample(100, vec![to("web-1", 1_000_000), to("web-2", 3_000_000)]),
+            &names(),
+        );
+        let map = g.snapshot();
+        let e = edge(&map, "demo/Pod/probe", "demo/Deployment/web");
+        assert_eq!(map.edges.len(), 1);
         assert_eq!(e.ports, vec!["80/TCP"]);
-        assert_eq!(e.total_connections, 1);
-        // 847343784 - 847323166
-        assert_eq!(e.connect.unwrap().p50, Duration::from_nanos(20_618));
-        // 847485870 - 847390603
-        let response = e.response.unwrap();
-        assert_eq!(response.p50, Duration::from_nanos(95_267));
-        assert_eq!(response.samples, 1);
-        assert!(e.is_active());
+        assert_eq!(e.services, vec!["web.demo"]);
+        assert_eq!(e.total_connections, 2);
+        assert_eq!(e.request_rate, 6.0);
+        assert_eq!(e.response.unwrap().max, Duration::from_millis(3));
+        assert_eq!(e.connect.unwrap().samples, 2);
         assert_eq!(e.health(), EdgeHealth::Ok);
-
-        let nginx = &map.nodes[e.to];
-        assert_eq!(nginx.name, "nginx");
-        assert_eq!(nginx.kind, NodeKind::Workload);
-        assert_eq!(nginx.kind_label, "Deployment");
+        assert_eq!(map.nodes[e.to].kind, NodeKind::Workload);
         assert_eq!(map.nodes[e.from].kind, NodeKind::Pod);
+        assert_eq!(map.requests, 6);
     }
 
     #[test]
-    fn times_udp_exchanges_like_dns_lookups() {
+    fn remembered_connections_show_up_idle() {
         let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[DNS_QUERY, DNS_ANSWER]);
-        let map = g.snapshot(t);
-        let e = edge(&map, "demo/Pod/probe", "kube-system/Deployment/coredns");
-        assert_eq!(e.ports, vec!["53/UDP"]);
-        assert_eq!(e.total_connections, 1);
-        assert_eq!(e.response.unwrap().p50, Duration::from_nanos(186_148));
-        assert!(e.connect.is_none());
-    }
-
-    #[test]
-    fn names_reserved_identities() {
-        let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[PROBE_FROM_NODE]);
-        let map = g.snapshot(t);
-        let e = edge(&map, "reserved:host", "kube-system/Deployment/coredns");
-        assert_eq!(map.nodes[e.from].kind, NodeKind::Host);
-        assert_eq!(map.nodes[e.from].name, "node");
-        // Seen mid-connection (a FIN): no new connection, no timings
-        assert_eq!(e.total_connections, 0);
-        assert!(e.response.is_none());
+        g.ingest(
+            &sample(100, vec![pair(pod("probe"), pod("web-1"))]),
+            &names(),
+        );
+        let map = g.snapshot();
+        assert_eq!(map.edges[0].health(), EdgeHealth::Idle);
+        // Listed again by the next watcher: no older than it was
+        let busy = Pair {
+            requests: 1,
+            ..pair(pod("probe"), pod("web-1"))
+        };
+        g.ingest(&sample(101, vec![busy]), &names());
+        g.restart();
+        g.ingest(
+            &sample(102, vec![pair(pod("probe"), pod("web-1"))]),
+            &names(),
+        );
+        assert!(g.snapshot().edges[0].is_active());
     }
 
     #[test]
     fn rates_cover_the_recent_window_and_age_out() {
         let mut g = TrafficGraph::new();
-        let base = parse_line(SYN).unwrap();
-        for i in 0..20 {
-            let mut f = base.clone();
-            f.time_ns = base.time_ns + i * SEC / 2;
-            f.src.port = 40_000 + i as u16;
-            g.ingest(&f);
+        for t in 100..=120 {
+            let busy = Pair {
+                requests: 2,
+                bytes: 5_000,
+                ..pair(pod("probe"), pod("web-1"))
+            };
+            g.ingest(&sample(t, vec![busy]), &names());
         }
-        let end = base.time_ns + 10 * SEC;
-        let map = g.snapshot(end);
-        let e = &map.edges[0];
-        assert_eq!(e.total_connections, 20);
-        assert!((e.conn_rate - 2.0).abs() < 0.11, "rate {}", e.conn_rate);
+        let map = g.snapshot();
+        assert_eq!(map.edges[0].request_rate, 2.0);
+        assert_eq!(map.edges[0].bytes_rate, 5_000.0);
 
-        let later = g.snapshot(end + 30 * SEC);
-        assert_eq!(later.edges[0].conn_rate, 0.0);
-        assert_eq!(later.edges[0].health(), EdgeHealth::Idle);
-        assert_eq!(later.edges[0].total_connections, 20);
+        g.ingest(&sample(150, vec![]), &names());
+        let map = g.snapshot();
+        assert_eq!(map.edges[0].request_rate, 0.0);
+        assert_eq!(map.edges[0].health(), EdgeHealth::Idle);
 
-        let gone = g.snapshot(end + 16 * 60 * SEC);
-        assert!(gone.edges.is_empty());
-        assert!(gone.nodes.is_empty());
+        g.ingest(&sample(120 + 16 * 60, vec![]), &names());
+        let map = g.snapshot();
+        assert!(map.edges.is_empty() && map.nodes.is_empty());
     }
 
     #[test]
-    fn resets_and_drops_mark_an_edge_failing() {
+    fn resets_and_silence_mark_an_edge_failing() {
         let mut g = TrafficGraph::new();
-        let syn = parse_line(SYN).unwrap();
-        g.ingest(&syn);
-        let mut rst = parse_line(SYN_ACK).unwrap();
-        rst.flags = Default::default();
-        rst.flags.rst = true;
-        g.ingest(&rst);
-        let map = g.snapshot(syn.time_ns);
-        assert_eq!(map.edges[0].resets, 1);
-        assert_eq!(map.edges[0].health(), EdgeHealth::Failing);
-
-        let mut g = TrafficGraph::new();
-        let mut drop = syn.clone();
-        drop.verdict = Verdict::Dropped;
-        drop.drop_reason = Some("POLICY_DENIED".into());
-        g.ingest(&drop);
-        let map = g.snapshot(syn.time_ns);
-        assert_eq!(map.edges[0].drops, 1);
-        assert_eq!(map.edges[0].drop_reason.as_deref(), Some("POLICY_DENIED"));
-        assert_eq!(map.edges[0].health(), EdgeHealth::Failing);
-    }
-
-    #[test]
-    fn counts_conntrack_bytes_after_the_baseline_and_names_services() {
-        let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[SYN, SYN_ACK]);
-        let mut services = HashMap::new();
-        services.insert(
-            Addr {
-                ip: Ipv4Addr::new(10, 49, 41, 168),
-                port: 80,
-            },
-            "nginx.demo".to_string(),
+        let refused = Pair {
+            opened: 2,
+            resets: 1,
+            ..pair(pod("probe"), pod("web-1"))
+        };
+        // A Service without pods is named, a real outside address is not
+        let silent = |ip| Pair {
+            opened: 9,
+            unanswered: 1,
+            ..pair(pod("probe"), End::Ip(ip))
+        };
+        g.ingest(
+            &sample(
+                100,
+                vec![refused, silent(VIP.ip), silent(Ipv4Addr::new(1, 1, 1, 1))],
+            ),
+            &names(),
         );
-        g.set_services(services);
-
-        let listing = |bytes: u64| {
-            [
-                format!("TCP IN 10.48.0.69:44972 -> 10.48.0.12:80 expires=1 Packets=3 Bytes={} RxFlagsSeen=0x02", bytes),
-                format!("TCP OUT 10.48.0.69:44972 -> 10.48.0.12:80 expires=1 Packets=3 Bytes={} RxFlagsSeen=0x02 RevNAT=1", bytes),
-                "TCP SVC 10.48.0.69:44972 -> 10.49.41.168:80 expires=1 Packets=1 Bytes=60 RevNAT=1".to_string(),
-                // The same client port, at the same time, to another Service:
-                // it must not name the nginx edge
-                "TCP SVC 10.48.0.69:44972 -> 10.49.99.99:8080 Bytes=60 RevNAT=7".to_string(),
-            ]
-            .iter()
-            .filter_map(|l| conntrack::parse_line(l))
-            .collect::<Vec<_>>()
-        };
-
-        g.apply_conntrack(&listing(1_000), t);
-        let map = g.snapshot(t);
-        let e = edge(&map, "demo/Pod/probe", "demo/Deployment/nginx");
-        assert_eq!(map.bytes, BytesState::Counted);
-        assert_eq!(e.bytes_rate, Some(0.0));
-        assert_eq!(e.services, vec!["nginx.demo"]);
-
-        g.apply_conntrack(&listing(31_000), t + 3 * SEC);
-        let map = g.snapshot(t + 3 * SEC);
-        let e = edge(&map, "demo/Pod/probe", "demo/Deployment/nginx");
-        assert_eq!(e.total_bytes, 30_000);
-        assert!((e.bytes_rate.unwrap() - 10_000.0).abs() < 1.0);
-    }
-
-    #[test]
-    fn throughput_holds_steady_whatever_the_listing_phase() {
-        let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[SYN, SYN_ACK]);
-        let listing = |bytes: u64| {
-            conntrack::parse_line(&format!(
-                "TCP IN 10.48.0.69:44972 -> 10.48.0.12:80 Bytes={}",
-                bytes
-            ))
-            .unwrap()
-        };
-        // 5 KB/s, listed every 5 s
-        for i in 0..6 {
-            g.apply_conntrack(&[listing(i * 25_000)], t + i as i64 * 5 * SEC);
-        }
-        let last = t + 25 * SEC;
-        // The window edge falls between listings and right on one: same rate
-        for offset in [0, SEC, 3 * SEC, 12 * SEC] {
-            let map = g.snapshot(last + offset);
-            let rate = map.edges[0].bytes_rate.unwrap();
-            assert!(
-                (rate - 5_000.0).abs() < 1.0,
-                "{} at +{}s",
-                rate,
-                offset / SEC
-            );
-        }
-    }
-
-    #[test]
-    fn busy_edges_keep_every_connection_in_the_rate() {
-        let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[SYN, SYN_ACK]);
-        // More connections on one pair than the sample cap
-        let listing = |bytes: u64| -> Vec<CtEntry> {
-            (0..MAX_SAMPLES as u16 + 500)
-                .map(|port| {
-                    conntrack::parse_line(&format!(
-                        "TCP IN 10.48.0.69:{} -> 10.48.0.12:80 Bytes={}",
-                        10_000 + port,
-                        bytes
-                    ))
-                    .unwrap()
-                })
-                .collect()
-        };
-        g.apply_conntrack(&listing(0), t);
-        g.apply_conntrack(&listing(100), t + 5 * SEC);
-        let map = g.snapshot(t + 5 * SEC);
-        let expected = (MAX_SAMPLES + 500) as f64 * 100.0 / 5.0;
-        assert_eq!(map.edges[0].bytes_rate, Some(expected));
-    }
-
-    #[test]
-    fn reports_when_the_datapath_does_not_count_bytes() {
-        let mut g = TrafficGraph::new();
-        let off =
-            conntrack::parse_line("TCP IN 10.0.0.1:1 -> 10.0.0.2:2 expires=1 Packets=0 Bytes=0")
-                .unwrap();
-        assert_eq!(g.snapshot(0).bytes, BytesState::Waiting);
-        g.apply_conntrack(&[off], 0);
-        let map = g.snapshot(0);
-        assert_eq!(map.bytes, BytesState::NotCounted);
-    }
-
-    #[test]
-    fn a_reused_port_starts_a_new_connection() {
-        let mut g = TrafficGraph::new();
-        let syn = parse_line(SYN).unwrap();
-        let mut fin = syn.clone();
-        fin.flags = Default::default();
-        fin.flags.fin = true;
-        fin.flags.ack = true;
-        let mut again = syn.clone();
-        again.time_ns += SEC;
-        g.ingest(&syn);
-        g.ingest(&fin);
-        g.ingest(&again);
-        let map = g.snapshot(again.time_ns);
-        assert_eq!(map.edges[0].total_connections, 2);
-    }
-
-    #[test]
-    fn replies_follow_the_connection_when_identities_differ_by_direction() {
-        // Ingress through the node: the request arrives as "outside", the
-        // answer leaves towards "the node"
-        let request = r#"{"flow":{"time":"2026-11-26T22:54:40.924000000Z","verdict":"FORWARDED","IP":{"source":"10.48.0.51","destination":"10.48.0.79"},"l4":{"TCP":{"source_port":35461,"destination_port":8000,"flags":{"PSH":true,"ACK":true}}},"source":{"identity":2},"destination":{"identity":7081,"namespace":"kube-system","pod_name":"traefik-6674f7f745-qk2b6","workloads":[{"name":"traefik","kind":"Deployment"}]},"is_reply":false}}"#;
-        let answer = r#"{"flow":{"time":"2026-11-26T22:54:40.924400000Z","verdict":"FORWARDED","IP":{"source":"10.48.0.79","destination":"10.48.0.51"},"l4":{"TCP":{"source_port":8000,"destination_port":35461,"flags":{"PSH":true,"ACK":true}}},"source":{"identity":7081,"namespace":"kube-system","pod_name":"traefik-6674f7f745-qk2b6","workloads":[{"name":"traefik","kind":"Deployment"}]},"destination":{"identity":1},"is_reply":true}}"#;
-        let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[request, answer]);
-        let bytes = conntrack::parse_line(
-            "TCP IN 10.48.0.51:35461 -> 10.48.0.79:8000 expires=1 Packets=4 Bytes=0",
-        )
-        .unwrap();
-        g.apply_conntrack(&[bytes], t);
-        let grown = CtEntry {
-            bytes: 2_000,
-            ..bytes
-        };
-        g.apply_conntrack(&[grown], t + SEC);
-        let map = g.snapshot(t + SEC);
-        assert_eq!(map.edges.len(), 1, "{:?}", map.edges);
-        let e = edge(&map, "reserved:world", "kube-system/Deployment/traefik");
-        assert_eq!(e.total_bytes, 2_000);
+        let map = g.snapshot();
+        assert_eq!(map.edges.len(), 3);
+        assert!(map.edges.iter().all(|e| e.health() == EdgeHealth::Failing));
+        let e = edge(&map, "demo/Pod/probe", "demo/Service/web");
+        assert_eq!(map.nodes[e.to].kind, NodeKind::Service);
+        edge(&map, "demo/Pod/probe", "reserved:world");
     }
 
     #[test]
     fn hiding_the_node_drops_its_edges_and_orphans() {
         let mut g = TrafficGraph::new();
-        let t = ingest_all(&mut g, &[PROBE_FROM_NODE, SYN, SYN_ACK]);
-        let map = g.snapshot(t);
+        g.ingest(
+            &sample(
+                100,
+                vec![
+                    pair(End::Node, pod("dns")),
+                    pair(pod("probe"), pod("web-1")),
+                ],
+            ),
+            &names(),
+        );
+        let map = g.snapshot();
         assert_eq!((map.nodes.len(), map.edges.len()), (4, 2));
         assert!(map.has_host_traffic());
 
         let services = map.without_host();
         assert!(!services.has_host_traffic());
-        assert_eq!(services.edges.len(), 1);
-        // coredns only talked to the node
-        assert_eq!(services.nodes.len(), 2);
+        assert_eq!((services.nodes.len(), services.edges.len()), (2, 1));
         let e = &services.edges[0];
         assert_eq!(services.nodes[e.from].name, "probe");
-        assert_eq!(services.nodes[e.to].name, "nginx");
+        assert_eq!(services.nodes[e.to].name, "web");
     }
 
     #[test]
     fn percentiles_use_nearest_rank() {
-        let samples: VecDeque<(i64, i64)> = (1..=100).map(|i| (0, i * 1_000)).collect();
-        let l = latency(&samples, 0).unwrap();
+        let samples: VecDeque<(i64, u64)> = (1..=100).map(|i| (0, i * 1_000)).collect();
+        let l = latency(&samples).unwrap();
         assert_eq!(l.p50, Duration::from_micros(50));
         assert_eq!(l.p95, Duration::from_micros(95));
         assert_eq!(l.max, Duration::from_micros(100));
         assert_eq!(l.samples, 100);
-        assert!(latency(&VecDeque::new(), 0).is_none());
+        assert!(latency(&VecDeque::new()).is_none());
     }
 }
