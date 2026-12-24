@@ -66,7 +66,12 @@ jobs:
             IFS=',' read -ra parts <<< "${OVERRIDE}"
             for p in "${parts[@]}"; do
               p="$(echo "$p" | xargs)"   # trim whitespace
-              [[ -n "$p" ]] && versions+=("$p")
+              [[ -n "$p" ]] || continue
+              if [[ ! "$p" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-k3s[0-9]+$ ]]; then
+                echo "::error::Not a k3s image version (expected e.g. v1.35.2-k3s1)"
+                exit 1
+              fi
+              versions+=("$p")
             done
           else
             # Stable k3s release tags look like v1.35.2+k3s1 (rc/alpha excluded by regex).
@@ -274,9 +279,11 @@ jobs:
 
       # One for both architectures: it holds no binaries
       - name: Build the base snapshot
+        env:
+          VERSION: ${{ matrix.version }}
         run: |
           chmod +x bin/k3dev
-          docker/base-snapshot/build.sh bin/k3dev "${{ matrix.version }}" helpers/base
+          docker/base-snapshot/build.sh bin/k3dev "$VERSION" helpers/base
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
@@ -293,10 +300,13 @@ jobs:
 
       - name: Compute tags
         id: tags
+        env:
+          VERSION: ${{ matrix.version }}
+          NEWEST: ${{ needs.discover.outputs.newest }}
         run: |
           set -euo pipefail
-          tags="${IMAGE}:${{ matrix.version }}"
-          if [[ "${{ matrix.version }}" == "${{ needs.discover.outputs.newest }}" ]]; then
+          tags="${IMAGE}:${VERSION}"
+          if [[ "$VERSION" == "$NEWEST" ]]; then
             tags="${tags},${IMAGE}:latest"
           fi
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
@@ -314,7 +324,9 @@ jobs:
           provenance: false
 
       - name: Test the base snapshot
-        run: docker/base-snapshot/test.sh bin/k3dev localhost/k3dev-k3s "${{ matrix.version }}"
+        env:
+          VERSION: ${{ matrix.version }}
+        run: docker/base-snapshot/test.sh bin/k3dev localhost/k3dev-k3s "$VERSION"
 
       # Append-only: each tag here is a unique, immutable k3s version (plus the
       # moving `:latest`). This step never overwrites or removes prior versions.
