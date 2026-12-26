@@ -66,6 +66,18 @@ pub struct K8sClient {
     client: Client,
 }
 
+/// Kubeconfig file a configured `kubeconfig` setting stands for:
+/// `~/.kube/config` when it is empty.
+pub(crate) fn kubeconfig_path(setting: Option<&str>) -> Result<std::path::PathBuf> {
+    match setting.filter(|s| !s.is_empty()) {
+        Some(p) => expand_home(Path::new(p)),
+        None => Ok(dirs::home_dir()
+            .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?
+            .join(".kube")
+            .join("config")),
+    }
+}
+
 impl K8sClient {
     /// Create a new K8s client.
     ///
@@ -81,13 +93,7 @@ impl K8sClient {
         let config = if path.is_none() && context.is_none() {
             Config::infer().await?
         } else {
-            let expanded = match path {
-                Some(p) => expand_home(Path::new(p))?,
-                None => dirs::home_dir()
-                    .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?
-                    .join(".kube")
-                    .join("config"),
-            };
+            let expanded = kubeconfig_path(path)?;
             let kubeconfig_data = Kubeconfig::read_from(&expanded)?;
             let config_options = KubeConfigOptions {
                 context: context.map(String::from),
