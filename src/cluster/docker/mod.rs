@@ -425,6 +425,20 @@ impl DockerManager {
             .and_then(|config| config.image)
     }
 
+    /// Get the command a container was created with, as one string
+    pub async fn container_command(&self, name: &str) -> Result<String> {
+        let info = self
+            .client
+            .inspect_container(name, None::<InspectContainerOptions>)
+            .await
+            .with_context(|| format!("Failed to inspect container {}", name))?;
+        Ok(info
+            .config
+            .and_then(|config| config.cmd)
+            .unwrap_or_default()
+            .join(" "))
+    }
+
     /// Send a signal to a running container.
     /// `signal` is a name like "SIGTERM" / "SIGKILL".
     pub async fn kill_container(&self, name: &str, signal: &str) -> Result<()> {

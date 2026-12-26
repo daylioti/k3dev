@@ -375,6 +375,7 @@ impl K3sManager {
             if let Err(e) = setup::upload_net(&self.docker, &self.config.container_name).await {
                 tracing::warn!(error = %e, "Failed to update k3dev-net before start");
             }
+            self.disarm_unconditional_restore().await?;
             // kubelet reads its config once, when it starts
             self.check_limits(self.write_kubelet_limits().await)?;
             // A previous start that failed on a port conflict leaves the
