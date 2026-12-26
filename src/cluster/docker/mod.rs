@@ -60,6 +60,17 @@ impl DockerManager {
         Self::new(crate::cluster::PlatformInfo::find_docker_socket_sync())
     }
 
+    /// Connect to a Docker API served on a loopback TCP port
+    #[cfg(target_os = "macos")]
+    pub fn from_loopback_port(port: u16) -> Result<Self> {
+        Ok(Self {
+            socket_path: PathBuf::new(),
+            client: Docker::connect_with_host(&format!("tcp://127.0.0.1:{}", port))
+                .with_context(|| format!("Failed to connect to Docker on port {}", port))?,
+            daemon_cpus: tokio::sync::OnceCell::new(),
+        })
+    }
+
     /// Connect to Docker using the resolved socket path.
     /// Falls back to DOCKER_HOST / default if the path doesn't exist (TCP/remote).
     fn connect(socket_path: &Path) -> Result<Docker> {

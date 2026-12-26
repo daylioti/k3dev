@@ -433,6 +433,11 @@ impl K3sManager {
             return Ok(StartOutcome::StartedExisting);
         }
 
+        // Without a server container, any pod containers of this cluster are
+        // orphans. A snapshot brings their pods back under the same UIDs, so
+        // kubelet would adopt them, wired into a namespace that is gone.
+        self.sweep_pod_containers(&output_tx).await;
+
         // Create new cluster - check snapshot first
         if self.config.speedup.use_snapshot {
             let docker_root = self.docker.get_docker_root_dir().await;
@@ -815,8 +820,9 @@ impl K3sManager {
     /// Best-effort: a container that fails to go is logged, not fatal, because
     /// the cluster still has to stop.
     async fn sweep_pod_containers(&self, output_tx: &mpsc::Sender<OutputLine>) {
-        let names = self
-            .docker
+        let relayed = self.pod_docker().await;
+        let docker = relayed.as_ref().unwrap_or(&self.docker);
+        let names = docker
             .list_cluster_pod_containers(&self.config.cluster_name)
             .await;
 
@@ -831,7 +837,40 @@ impl K3sManager {
             )))
             .await;
 
-        self.docker.remove_containers(&names).await;
+        docker.remove_containers(&names).await;
+    }
+
+    /// Connection that sees the pod containers, when `self.docker` does not:
+    /// Docker Desktop's host socket leaves them out of listings, so they are
+    /// reached through the relay to the VM's own socket.
+    ///
+    /// `None` means to use `self.docker`, also when the relay cannot be set up.
+    /// The relay only needs an image that is already here: without one, no
+    /// cluster has run, so there is nothing worth a download to look for.
+    #[cfg(target_os = "macos")]
+    async fn pod_docker(&self) -> Option<DockerManager> {
+        use crate::cluster::docker_relay;
+
+        let image = self.config.k3s_image();
+        if !docker_relay::needed() || !self.docker.image_exists(&image).await {
+            return None;
+        }
+        let connected = match docker_relay::ensure(&self.docker, &image).await {
+            Ok(port) => DockerManager::from_loopback_port(port),
+            Err(e) => Err(e),
+        };
+        match connected {
+            Ok(docker) => Some(docker),
+            Err(e) => {
+                tracing::warn!(error = %e, "No Docker relay: pod containers may be left behind");
+                None
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    async fn pod_docker(&self) -> Option<DockerManager> {
+        None
     }
 
     /// Delete the k3s cluster and cleanup. With `delete_snapshots` the snapshot
@@ -894,9 +933,11 @@ impl K3sManager {
             .await;
         // Best effort: a transient Docker listing failure must not skip the
         // host-state, network, volume and kubeconfig cleanup that follows.
-        match self.owned_pod_containers(&pod_uids).await {
+        let relayed = self.pod_docker().await;
+        let docker = relayed.as_ref().unwrap_or(&self.docker);
+        match self.owned_pod_containers(docker, &pod_uids).await {
             Ok((mine, foreign)) => {
-                self.docker.remove_containers(&mine).await;
+                docker.remove_containers(&mine).await;
                 if foreign > 0 {
                     let _ = output_tx
                         .send(OutputLine::info(format!(
@@ -1060,13 +1101,13 @@ impl K3sManager {
     /// which carries no mounts of its own.
     async fn owned_pod_containers(
         &self,
+        docker: &DockerManager,
         kubelet_pod_uids: &[String],
     ) -> Result<(Vec<String>, usize)> {
         let docker_root = self.docker.get_docker_root_dir().await;
         let pods_dir = format!("{}/pods/", self.config.kubelet_root_dir(&docker_root));
-        let containers = self.docker.list_containers_with_mounts("k8s_").await?;
-        let labelled: HashSet<String> = self
-            .docker
+        let containers = docker.list_containers_with_mounts("k8s_").await?;
+        let labelled: HashSet<String> = docker
             .list_cluster_pod_containers(&self.config.cluster_name)
             .await
             .into_iter()
