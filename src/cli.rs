@@ -836,6 +836,24 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
     Ok(0)
 }
 
+/// `kubectl` pointed at the configured cluster, the same one
+/// `create_k8s_client` connects to. A bare `kubectl` would follow the user's
+/// current-context, which may be another cluster.
+fn kubectl_command(cluster_config: &ClusterConfig) -> Result<std::process::Command> {
+    let kubeconfig = cluster_config.kubeconfig.as_deref();
+    let context = cluster_config.context.as_deref().filter(|c| !c.is_empty());
+
+    let mut cmd = std::process::Command::new("kubectl");
+    if context.is_some() || kubeconfig.is_some_and(|k| !k.is_empty()) {
+        cmd.arg("--kubeconfig")
+            .arg(crate::k8s::kubeconfig_path(kubeconfig)?);
+    }
+    if let Some(context) = context {
+        cmd.args(["--context", context]);
+    }
+    Ok(cmd)
+}
+
 /// View pod logs
 pub async fn run_cli_logs(
     config_path: Option<&str>,
@@ -855,7 +873,7 @@ pub async fn run_cli_logs(
 
     if follow {
         // For follow mode, use kubectl directly since it handles streaming well
-        let mut cmd = std::process::Command::new("kubectl");
+        let mut cmd = kubectl_command(&load_cluster_config(config_path).1)?;
         cmd.args(["logs", "-f", pod, "-n", namespace]);
         if let Some(c) = container {
             cmd.args(["-c", c]);
@@ -1008,7 +1026,7 @@ pub async fn run_cli_exec(
     }
 
     // Use kubectl exec for interactive TTY support
-    let mut kubectl = std::process::Command::new("kubectl");
+    let mut kubectl = kubectl_command(&load_cluster_config(config_path).1)?;
     kubectl.args(["exec", "-it", pod, "-n", namespace]);
     if let Some(c) = container {
         kubectl.args(["-c", c]);
@@ -1211,4 +1229,40 @@ fn print_output_line(line: &OutputLine) {
         "\x1b[90m{}\x1b[0m {}{}{}",
         timestamp, color_code, line.content, reset
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kubectl_args(kubeconfig: Option<&str>, context: Option<&str>) -> Vec<String> {
+        let config = ClusterConfig {
+            kubeconfig: kubeconfig.map(String::from),
+            context: context.map(String::from),
+            ..Default::default()
+        };
+        kubectl_command(&config)
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn kubectl_targets_the_configured_cluster() {
+        assert_eq!(
+            kubectl_args(Some("/tmp/kube.yaml"), Some("alpha")),
+            ["--kubeconfig", "/tmp/kube.yaml", "--context", "alpha"]
+        );
+        // The default file is named too, so $KUBECONFIG cannot redirect it
+        let args = kubectl_args(None, Some("alpha"));
+        assert!(args[1].ends_with(".kube/config"), "{args:?}");
+        assert_eq!(args[2..], ["--context", "alpha"]);
+    }
+
+    #[test]
+    fn kubectl_picks_its_own_cluster_when_none_is_configured() {
+        assert!(kubectl_args(None, None).is_empty());
+        assert!(kubectl_args(Some(""), Some("")).is_empty());
+    }
 }

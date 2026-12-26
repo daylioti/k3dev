@@ -105,8 +105,8 @@ impl K3sManager {
             .await;
 
         let copy_cmd = format!(
-            "mkdir -p /snapshot-data && \
-             rm -rf /snapshot-data/rancher /snapshot-data/pv && \
+            "rm -rf /snapshot-data && \
+             mkdir -p /snapshot-data && \
              cp -a {} /snapshot-data/rancher && \
              cp -a {} /snapshot-data/pv && \
              rm -f /snapshot-data/rancher/{}",
@@ -204,8 +204,8 @@ impl K3sManager {
 
         // Copy volume data into container filesystem for snapshot
         let copy_cmd = format!(
-            "mkdir -p /snapshot-data && \
-             rm -rf /snapshot-data/rancher /snapshot-data/pv && \
+            "rm -rf /snapshot-data && \
+             mkdir -p /snapshot-data && \
              cp -a {} /snapshot-data/rancher && \
              cp -a {} /snapshot-data/pv && \
              rm -f /snapshot-data/rancher/{}",
@@ -244,6 +244,57 @@ impl K3sManager {
             )))
             .await;
 
+        Ok(())
+    }
+
+    /// Marks a restore in progress, in the rancher volume
+    const RESTORE_MARKER: &'static str = ".k3dev-restoring";
+
+    /// Shell that fills the cluster's volumes from the snapshot image.
+    ///
+    /// It is part of the container's command, so it runs on every start of the
+    /// container, not only the first. Volumes that already hold a cluster
+    /// database are newer than the snapshot and are left alone. The marker
+    /// tells a restore that was cut short, which is done again, from a
+    /// finished one.
+    fn restore_script(snapshot: &str, rancher: &str, pv: &str) -> String {
+        format!(
+            "if [ -d {snapshot} ] && \
+                {{ [ -e {rancher}/{marker} ] || [ ! -e {rancher}/server/db/state.db ]; }}; then \
+               echo 'Restoring cluster state from snapshot...' && \
+               mkdir -p {rancher} {pv} && \
+               touch {rancher}/{marker} && \
+               {{ cp -a {snapshot}/rancher/. {rancher}/ 2>/dev/null || true; }} && \
+               {{ cp -a {snapshot}/pv/. {pv}/ 2>/dev/null || true; }} && \
+               rm -f {rancher}/{marker} && \
+               echo 'Cluster state restored'; \
+             fi",
+            marker = Self::RESTORE_MARKER,
+        )
+    }
+
+    /// Whether a container's command restores the snapshot on every start,
+    /// over whatever the cluster has stored since. Containers created by older
+    /// versions do, and a container's command cannot be changed.
+    fn restores_unconditionally(command: &str) -> bool {
+        command.contains("/snapshot-data") && !command.contains(Self::RESTORE_MARKER)
+    }
+
+    /// Keep an existing, stopped container from overwriting the cluster with
+    /// its snapshot. An empty file takes the place of the snapshot directory,
+    /// which such a command checks for with `-d`.
+    pub(super) async fn disarm_unconditional_restore(&self) -> Result<()> {
+        let name = &self.config.container_name;
+        let command = self.docker.container_command(name).await?;
+        if Self::restores_unconditionally(&command) {
+            self.docker
+                .copy_to_container(name, "snapshot-data", b"", "/")
+                .await
+                .context(
+                    "Not starting the cluster: its container would overwrite the \
+                     current state with the snapshot it was created from",
+                )?;
+        }
         Ok(())
     }
 
@@ -289,17 +340,14 @@ impl K3sManager {
             "-c".to_string(),
             format!(
                 "set -e && \
-                 if [ -d /snapshot-data ]; then \
-                   echo 'Restoring cluster state from snapshot...' && \
-                   mkdir -p {rancher} {pv} && \
-                   cp -a /snapshot-data/rancher/. {rancher}/ 2>/dev/null || true && \
-                   cp -a /snapshot-data/pv/. {pv}/ 2>/dev/null || true && \
-                   echo 'Cluster state restored'; \
-                 fi && \
+                 {restore} && \
                  mkdir -p /run/k3s {cgroup_path} && \
                  {prologue}{server}",
-                rancher = Self::RANCHER_DATA_PATH,
-                pv = pv_storage_path,
+                restore = Self::restore_script(
+                    "/snapshot-data",
+                    Self::RANCHER_DATA_PATH,
+                    &pv_storage_path
+                ),
                 cgroup_path = self.config.cgroup_root_path(),
                 prologue = Self::server_prologue(&self.config, use_proxy),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
@@ -549,5 +597,97 @@ impl K3sManager {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// Snapshot, rancher and PV directories, removed on drop
+    struct Dirs(PathBuf);
+
+    impl Dirs {
+        fn new(test: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("k3dev-restore-{}-{}", test, std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let dirs = Self(root);
+            dirs.write("snapshot/rancher/server/db/state.db", "snapshot");
+            dirs.write("snapshot/pv/data", "snapshot");
+            fs::create_dir_all(dirs.0.join("rancher")).unwrap();
+            fs::create_dir_all(dirs.0.join("pv")).unwrap();
+            dirs
+        }
+
+        fn write(&self, path: &str, content: &str) {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+        }
+
+        fn read(&self, path: &str) -> String {
+            fs::read_to_string(self.0.join(path)).unwrap()
+        }
+
+        fn restore(&self) {
+            let path = |p: &str| Path::new(&self.0).join(p).display().to_string();
+            let script =
+                K3sManager::restore_script(&path("snapshot"), &path("rancher"), &path("pv"));
+            let status = std::process::Command::new("sh")
+                .args(["-c", &format!("set -e && {script} && true")])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{script}");
+        }
+    }
+
+    impl Drop for Dirs {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restore_fills_empty_volumes() {
+        let dirs = Dirs::new("empty");
+        dirs.restore();
+        assert_eq!(dirs.read("rancher/server/db/state.db"), "snapshot");
+        assert_eq!(dirs.read("pv/data"), "snapshot");
+        assert!(!dirs.0.join("rancher/.k3dev-restoring").exists());
+    }
+
+    #[test]
+    fn restore_keeps_what_the_cluster_stored_since() {
+        let dirs = Dirs::new("again");
+        dirs.restore();
+        dirs.write("rancher/server/db/state.db", "newer");
+        dirs.write("pv/data", "newer");
+        dirs.restore();
+        assert_eq!(dirs.read("rancher/server/db/state.db"), "newer");
+        assert_eq!(dirs.read("pv/data"), "newer");
+    }
+
+    #[test]
+    fn an_interrupted_restore_is_done_again() {
+        let dirs = Dirs::new("interrupted");
+        dirs.write("rancher/server/db/state.db", "part");
+        dirs.write("rancher/.k3dev-restoring", "");
+        dirs.restore();
+        assert_eq!(dirs.read("rancher/server/db/state.db"), "snapshot");
+        assert_eq!(dirs.read("pv/data"), "snapshot");
+    }
+
+    #[test]
+    fn only_commands_without_the_guard_restore_unconditionally() {
+        assert!(K3sManager::restores_unconditionally(
+            "if [ -d /snapshot-data ]; then cp -a /snapshot-data/rancher/. /data/; fi"
+        ));
+        assert!(!K3sManager::restores_unconditionally(
+            &K3sManager::restore_script("/snapshot-data", "/data", "/pv")
+        ));
+        assert!(!K3sManager::restores_unconditionally("k3s server"));
     }
 }
