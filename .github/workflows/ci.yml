@@ -56,6 +56,9 @@ jobs:
       - name: Run tests
         run: cargo test --all-features
 
+      - name: Check the helper crates
+        run: make helpers
+
   check-macos:
     name: Check (macOS)
     runs-on: macos-latest
