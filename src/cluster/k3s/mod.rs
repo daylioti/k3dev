@@ -952,6 +952,11 @@ impl K3sManager {
         }
     }
 
+    /// How long the relay of `open_pod_relay` serves at most. Listing and
+    /// removing a cluster's pod containers takes seconds; this is for the
+    /// stop or destroy that was interrupted and never closed it.
+    const POD_RELAY_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
+
     fn pod_relay_name(&self) -> String {
         format!("{}-relay", self.config.container_name)
     }
@@ -975,7 +980,9 @@ impl K3sManager {
             let name = self.pod_relay_name();
             // Left over from an interrupted stop or destroy
             let _ = self.docker.remove_container(&name, true).await;
-            let port = docker_relay::ensure(&self.docker, &name, &image).await?;
+            let port =
+                docker_relay::ensure(&self.docker, &name, &image, Some(Self::POD_RELAY_LIFETIME))
+                    .await?;
             DockerManager::from_relay_port(port).map(Some)
         }
         .await;

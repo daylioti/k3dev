@@ -468,6 +468,7 @@ async fn run_docker_passthrough(args: &[String], config_path: Option<&str>) -> R
             &docker,
             cluster::docker_relay::RELAY_CONTAINER,
             &cluster_config.k3s_image(),
+            None,
         )
         .await?;
         command.env("DOCKER_HOST", format!("tcp://127.0.0.1:{}", relay_port));

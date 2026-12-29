@@ -8,8 +8,10 @@
 //!
 //! Removing a cluster's pod containers needs the same view. That uses a relay
 //! of its own, for just as long as it takes: the shared one goes away when
-//! another cluster stops, which may be in the middle of it. Looking at a running
-//! cluster's pods takes no relay: see `DockerManager::list_pod_containers`.
+//! another cluster stops, which may be in the middle of it. That relay also ends
+//! by itself, since an interrupted stop or destroy never gets to remove it.
+//! Looking at a running cluster's pods takes no relay: see
+//! `DockerManager::list_pod_containers`.
 //!
 //! The relay is the unauthenticated Docker API, so it is published on loopback
 //! only. Docker picks the host port, so it can never collide with anything else
@@ -71,17 +73,24 @@ pub async fn needed_by(docker: &DockerManager) -> Result<bool> {
 /// port it answers on.
 ///
 /// `image` is only used to create the relay: the k3dev k3s image ships socat,
-/// and the embedded copy covers a custom image without it.
-pub async fn ensure(docker: &DockerManager, name: &str, image: &str) -> Result<u16> {
+/// and the embedded copy covers a custom image without it. A relay created
+/// with a `lifetime` stops serving after it, whoever is still there to remove
+/// it or not.
+pub async fn ensure(
+    docker: &DockerManager,
+    name: &str,
+    image: &str,
+    lifetime: Option<Duration>,
+) -> Result<u16> {
     if !docker.container_exists(name).await {
-        create(docker, name, image).await?;
+        create(docker, name, image, lifetime).await?;
     } else if !docker.container_running(name).await
         && docker.start_container(name).await.is_err()
         && !docker.container_running(name).await
     {
         // Holds no state, so a relay that won't start is simply replaced
         docker.remove_container(name, true).await?;
-        create(docker, name, image).await?;
+        create(docker, name, image, lifetime).await?;
     }
 
     let socat_present = docker
@@ -125,7 +134,12 @@ pub async fn remove_if_idle(docker: &DockerManager) {
     }
 }
 
-async fn create(docker: &DockerManager, name: &str, image: &str) -> Result<()> {
+async fn create(
+    docker: &DockerManager,
+    name: &str,
+    image: &str,
+    lifetime: Option<Duration>,
+) -> Result<()> {
     if !docker.image_exists(image).await {
         docker
             .pull_image(image)
@@ -145,7 +159,7 @@ async fn create(docker: &DockerManager, name: &str, image: &str) -> Result<()> {
         pid_host: true,
         ports: vec![PortMapping::loopback(0, RELAY_PORT)],
         entrypoint: Some(String::new()),
-        command: Some(relay_command()),
+        command: Some(relay_command(lifetime)),
         labels,
         ..Default::default()
     };
@@ -193,18 +207,21 @@ async fn wait_for_concurrent_create(docker: &DockerManager, name: &str) -> Resul
 }
 
 /// socat may only be uploaded after the container starts (see `ensure`), so
-/// the command waits for it before handing over.
-fn relay_command() -> Vec<String> {
+/// the command waits for it before handing over. With a `lifetime` the shell
+/// stays instead, to end socat and with it the container.
+fn relay_command(lifetime: Option<Duration>) -> Vec<String> {
+    let serve = format!(
+        "{} TCP-LISTEN:{},fork,reuseaddr UNIX-CONNECT:{}",
+        SOCAT_PATH, RELAY_PORT, RAW_DOCKER_SOCK
+    );
+    let serve = match lifetime {
+        Some(lifetime) => format!("{} & sleep {}; kill $!", serve, lifetime.as_secs()),
+        None => format!("exec {}", serve),
+    };
     vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
-        format!(
-            "until [ -x {socat} ]; do sleep 0.1; done; \
-             exec {socat} TCP-LISTEN:{port},fork,reuseaddr UNIX-CONNECT:{sock}",
-            socat = SOCAT_PATH,
-            port = RELAY_PORT,
-            sock = RAW_DOCKER_SOCK,
-        ),
+        format!("until [ -x {} ]; do sleep 0.1; done; {}", SOCAT_PATH, serve),
     ]
 }
 
@@ -257,11 +274,20 @@ mod tests {
 
     #[test]
     fn relay_waits_for_socat_and_targets_the_raw_socket() {
-        let command = relay_command();
+        let command = relay_command(None);
         let script = &command[2];
         assert!(script.starts_with("until [ -x /usr/local/bin/socat ]"));
-        assert!(script.contains("TCP-LISTEN:2375,fork,reuseaddr"));
+        assert!(script.contains("; exec /usr/local/bin/socat TCP-LISTEN:2375,fork,reuseaddr"));
         assert!(script.ends_with("UNIX-CONNECT:/proc/1/root/run/docker.sock"));
+    }
+
+    #[test]
+    fn a_relay_with_a_lifetime_ends_by_itself() {
+        let command = relay_command(Some(Duration::from_secs(90)));
+        let script = &command[2];
+        assert!(script.starts_with("until [ -x /usr/local/bin/socat ]"));
+        assert!(!script.contains("exec "));
+        assert!(script.ends_with("UNIX-CONNECT:/proc/1/root/run/docker.sock & sleep 90; kill $!"));
     }
 
     #[test]
