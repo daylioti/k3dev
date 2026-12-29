@@ -1,7 +1,8 @@
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
+use bollard::models::SystemInfo;
 use bollard::Docker;
 use once_cell::sync::Lazy;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Detected CPU architecture
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -60,65 +61,138 @@ fn parse_remote_host(url: &str) -> Option<String> {
     None
 }
 
-/// Check if DOCKER_HOST (or Docker context endpoint) is a TCP/HTTP URL.
+/// Check if the selected Docker endpoint is a TCP/HTTP URL.
 /// Returns the full URL if so, None if it's a unix socket or unset.
 pub fn docker_host_tcp_url() -> Option<String> {
-    // Check DOCKER_HOST env var
-    if let Ok(host) = std::env::var("DOCKER_HOST") {
-        for prefix in &["tcp://", "http://", "https://"] {
-            if host.starts_with(prefix) {
-                return Some(host);
-            }
-        }
-        return None;
-    }
-
-    // Check Docker context endpoint
-    if let Some(endpoint) = docker_endpoint_from_context() {
-        for prefix in &["tcp://", "http://", "https://"] {
-            if endpoint.starts_with(prefix) {
-                return Some(endpoint);
-            }
-        }
-    }
-
-    None
+    docker_endpoint().ok().flatten().filter(|endpoint| {
+        ["tcp://", "http://", "https://"]
+            .iter()
+            .any(|prefix| endpoint.starts_with(prefix))
+    })
 }
 
-/// Detect whether Docker is local or remote based on DOCKER_HOST and Docker context
+/// The selected Docker endpoint if it is reached over the network. The client
+/// has to connect to this URL even when the machine also has a local socket.
+pub fn docker_network_endpoint() -> Option<String> {
+    docker_endpoint()
+        .ok()
+        .flatten()
+        .filter(|_| docker_host_tcp_url().is_some() || PlatformInfo::is_docker_remote())
+}
+
+/// Detect whether Docker is local or remote based on the selected endpoint
 fn detect_docker_location() -> DockerLocation {
-    // 1. Check DOCKER_HOST env var
-    if let Ok(host) = std::env::var("DOCKER_HOST") {
-        if let Some(remote_host) = parse_remote_host(&host) {
-            return DockerLocation::Remote(remote_host);
-        }
-        // unix:// or bare path = local
-        return DockerLocation::Local;
+    let endpoint = docker_endpoint().ok().flatten();
+    match endpoint.and_then(|endpoint| parse_remote_host(&endpoint)) {
+        Some(remote_host) => DockerLocation::Remote(remote_host),
+        None => DockerLocation::Local,
     }
-
-    // 2. Check Docker context for non-unix endpoints
-    if let Some(endpoint) = docker_endpoint_from_context() {
-        if let Some(remote_host) = parse_remote_host(&endpoint) {
-            return DockerLocation::Remote(remote_host);
-        }
-    }
-
-    DockerLocation::Local
 }
 
-/// Read Docker endpoint URL from Docker context configuration.
-/// Returns the raw Host string (e.g., "unix:///var/run/docker.sock" or "tcp://remote:2375")
-fn docker_endpoint_from_context() -> Option<String> {
-    let docker_dir = dirs::home_dir()?.join(".docker");
-    let config_path = docker_dir.join("config.json");
-    let config_content = std::fs::read_to_string(config_path).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&config_content).ok()?;
-    let context_name = config.get("currentContext")?.as_str()?;
+/// The Docker endpoint the user selected, as the docker CLI resolves it.
+/// Everything that needs to know the daemon starts from here. None means
+/// nothing is selected and the well-known sockets are tried.
+///
+/// Fails when the selected endpoint cannot be used. Another daemon must not
+/// take its place: the clusters found and made there would not be the ones
+/// meant, and `docker` would not show them. That includes a selected context
+/// whose socket is gone, since a stopped tool looks just like a removed one.
+fn docker_endpoint() -> Result<Option<String>> {
+    let selected = select_docker_endpoint(
+        env_var("DOCKER_HOST"),
+        env_var("DOCKER_CONTEXT"),
+        docker_config_dir(),
+    )?;
+    let Some((endpoint, selected_by)) = selected else {
+        return Ok(None);
+    };
+    check_endpoint(&endpoint, &selected_by)?;
+    Ok(Some(endpoint))
+}
 
-    if context_name == "default" || context_name.is_empty() {
-        return None;
+/// An environment variable, unset if empty
+fn env_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Where the docker CLI keeps its configuration: contexts and registry logins
+pub(crate) fn docker_config_dir() -> Option<PathBuf> {
+    env_var("DOCKER_CONFIG")
+        .map(PathBuf::from)
+        .or_else(|| Some(dirs::home_dir()?.join(".docker")))
+}
+
+/// Fail with the reason if k3dev cannot connect to the selected `endpoint`
+fn check_endpoint(endpoint: &str, selected_by: &str) -> Result<()> {
+    match endpoint.split_once("://") {
+        Some(("tcp" | "http", _)) => return Ok(()),
+        Some(("unix", _)) => {}
+        None if endpoint.starts_with('/') => {}
+        Some((scheme, _)) => bail!(
+            "{selected_by} is {endpoint}, but k3dev does not support Docker over {scheme}://. \
+             Use a unix:// socket or a tcp:// address"
+        ),
+        None => bail!(
+            "{selected_by} is {endpoint}, which is neither a unix:// socket nor a tcp:// address"
+        ),
     }
+    let socket = endpoint_socket(endpoint);
+    match socket.try_exists() {
+        Ok(true) => Ok(()),
+        Ok(false) => bail!(
+            "{selected_by} is {endpoint}, but that Docker socket does not exist. \
+             Start the Docker it belongs to, or select another one"
+        ),
+        Err(e) => {
+            bail!("{selected_by} is {endpoint}, but that Docker socket is not accessible: {e}")
+        }
+    }
+}
 
+/// The docker CLI's order: DOCKER_HOST, the context named by DOCKER_CONTEXT,
+/// the context selected in the CLI's config file.
+/// Returns the raw Host string (e.g., "unix:///var/run/docker.sock" or "tcp://remote:2375")
+/// and what selected it, for messages
+fn select_docker_endpoint(
+    host: Option<String>,
+    context: Option<String>,
+    docker_dir: Option<PathBuf>,
+) -> Result<Option<(String, String)>> {
+    if let Some(host) = host {
+        return Ok(Some((host, "DOCKER_HOST".to_string())));
+    }
+    let Some(docker_dir) = docker_dir else {
+        return Ok(None);
+    };
+    let from_variable = context.is_some();
+    let context_name = context.or_else(|| {
+        let config = std::fs::read_to_string(docker_dir.join("config.json")).ok()?;
+        let config: serde_json::Value = serde_json::from_str(&config).ok()?;
+        Some(config.get("currentContext")?.as_str()?.to_string())
+    });
+
+    // "default" context means use default socket — skip context lookup
+    let Some(context_name) = context_name.filter(|name| name != "default" && !name.is_empty())
+    else {
+        return Ok(None);
+    };
+    let selected_by = if from_variable {
+        format!("The Docker context \"{context_name}\" named by DOCKER_CONTEXT")
+    } else {
+        format!("The Docker context \"{context_name}\" selected with `docker context use`")
+    };
+
+    match context_endpoint(&docker_dir, &context_name) {
+        Some(endpoint) => Ok(Some((endpoint, selected_by))),
+        None => bail!(
+            "{selected_by} has no Docker endpoint in {}. `docker context ls` lists the contexts there are",
+            docker_dir.display()
+        ),
+    }
+}
+
+/// The Docker endpoint of a context of the docker CLI
+fn context_endpoint(docker_dir: &Path, context_name: &str) -> Option<String> {
     let contexts_dir = docker_dir.join("contexts").join("meta");
     let entries = std::fs::read_dir(contexts_dir).ok()?;
     for entry in entries.flatten() {
@@ -139,6 +213,23 @@ fn docker_endpoint_from_context() -> Option<String> {
     }
 
     None
+}
+
+/// Socket path of a `unix://` endpoint; a bare path is taken as it is
+fn endpoint_socket(endpoint: &str) -> PathBuf {
+    PathBuf::from(endpoint.strip_prefix("unix://").unwrap_or(endpoint))
+}
+
+/// Total memory in bytes from the contents of `/proc/meminfo`
+fn parse_mem_total(meminfo: &str) -> Option<i64> {
+    let kib: i64 = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?
+        .trim()
+        .strip_suffix(" kB")?
+        .parse()
+        .ok()?;
+    Some(kib * 1024)
 }
 
 /// Platform detection and runtime management
@@ -174,6 +265,15 @@ impl PlatformInfo {
         };
 
         Ok(Self { arch })
+    }
+
+    /// Name of the operating system k3dev runs on
+    pub fn os_name() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            "Linux"
+        }
     }
 
     /// Detect if running under WSL1 (no real Linux kernel)
@@ -234,32 +334,12 @@ impl PlatformInfo {
         }
 
         // Local Docker: find the actual socket file
-        // 1. Check DOCKER_HOST env var
-        if let Ok(host) = std::env::var("DOCKER_HOST") {
-            let path = host.strip_prefix("unix://").unwrap_or(&host);
-            let sock = PathBuf::from(path);
-            if sock.exists() {
-                return Ok(sock);
-            }
+        if let Some(sock) = Self::local_docker_socket()? {
+            return Ok(sock);
         }
 
-        // 2. Check Docker context (currentContext in ~/.docker/config.json)
-        if let Some(sock) = Self::docker_socket_from_context() {
-            if sock.exists() {
-                return Ok(sock);
-            }
-        }
-
-        // 3. Try common socket locations
+        // Provide helpful error with permission diagnostics
         let candidates = Self::docker_socket_candidates();
-        for candidate in &candidates {
-            let sock = PathBuf::from(candidate);
-            if sock.exists() {
-                return Ok(sock);
-            }
-        }
-
-        // 4. Provide helpful error with permission diagnostics
         let mut error_msg =
             "Docker socket not found. Set DOCKER_HOST or ensure Docker is running.".to_string();
 
@@ -289,30 +369,45 @@ impl PlatformInfo {
     }
 
     /// Get the Docker socket path to use as a bind mount source when creating
-    /// the k3s container. On macOS with Docker Desktop, this must be
-    /// `/var/run/docker.sock` (the well-known path that Docker Desktop
-    /// intercepts and forwards into the VM), not the actual macOS proxy socket.
-    /// On Linux or when using DOCKER_HOST, returns the actual socket path.
-    pub fn docker_socket_mount_source(&self, socket_path: &std::path::Path) -> String {
-        #[cfg(target_os = "macos")]
-        {
-            // Docker Desktop on macOS requires `/var/run/docker.sock` as the
-            // bind mount source. It intercepts this specific path and creates
-            // a proper socket connection inside the container's VM. Mounting
-            // the macOS proxy socket (e.g., ~/.docker/run/docker.sock) via
-            // virtiofs results in a non-functional socket inside the container.
-            let default = "/var/run/docker.sock";
-            let default_path = std::path::Path::new(default);
-            if socket_path != default_path {
-                tracing::info!(
-                    resolved = %socket_path.display(),
-                    mount_source = default,
-                    "macOS detected: using standard Docker socket path for container mount"
-                );
-                return default.to_string();
-            }
+    /// the k3s container.
+    ///
+    /// The daemon resolves the source on its own machine. When that is a VM
+    /// (see `DockerManager::runs_in_vm`), the client's socket is only the near
+    /// end of a forward: its path does not exist there, and Docker would mount
+    /// an empty directory. `/var/run/docker.sock` is where the VM's daemon
+    /// listens, and the path Docker Desktop maps to a working socket.
+    pub fn docker_socket_mount_source(
+        &self,
+        socket_path: &std::path::Path,
+        daemon_in_vm: bool,
+    ) -> String {
+        if daemon_in_vm {
+            return "/var/run/docker.sock".to_string();
         }
         socket_path.to_string_lossy().to_string()
+    }
+
+    /// Whether `info` describes a daemon on another machine than this one, given
+    /// this machine's kernel release and total memory in bytes.
+    ///
+    /// A daemon on this machine reports both exactly as we read them. The kernel
+    /// alone would not do, since a VM can run the same distribution as its host,
+    /// and neither would the host name, which differs when k3dev itself runs in
+    /// a container. What the daemon or this machine leaves out decides nothing.
+    pub fn is_other_machine(info: &SystemInfo, kernel: Option<&str>, memory: Option<i64>) -> bool {
+        matches!((info.kernel_version.as_deref(), kernel), (Some(d), Some(l)) if d != l)
+            || matches!((info.mem_total, memory), (Some(d), Some(l)) if d != l)
+    }
+
+    /// This machine's kernel release and total memory, as Docker reports them
+    pub fn local_machine() -> (Option<String>, Option<i64>) {
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .ok()
+            .map(|release| release.trim().to_string());
+        let memory = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|meminfo| parse_mem_total(&meminfo));
+        (kernel, memory)
     }
 
     /// Common Docker socket paths to check, in priority order
@@ -356,45 +451,42 @@ impl PlatformInfo {
         candidates
     }
 
-    /// Read Docker socket endpoint from Docker context configuration.
-    /// Parses ~/.docker/config.json for currentContext, then reads the
-    /// context's endpoint from ~/.docker/contexts/meta/<hash>/meta.json.
-    fn docker_socket_from_context() -> Option<PathBuf> {
-        let docker_dir = dirs::home_dir()?.join(".docker");
-
-        // Read currentContext from config.json
-        let config_path = docker_dir.join("config.json");
-        let config_content = std::fs::read_to_string(config_path).ok()?;
-        let config: serde_json::Value = serde_json::from_str(&config_content).ok()?;
-        let context_name = config.get("currentContext")?.as_str()?;
-
-        // "default" context means use default socket — skip context lookup
-        if context_name == "default" || context_name.is_empty() {
-            return None;
+    /// The local daemon's socket: the selected endpoint's, or the first
+    /// well-known one that exists if nothing is selected.
+    fn local_docker_socket() -> Result<Option<PathBuf>> {
+        if let Some(endpoint) = docker_endpoint()? {
+            return Ok(Some(endpoint_socket(&endpoint)));
         }
+        Ok(Self::docker_socket_candidates()
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|sock| sock.exists()))
+    }
 
-        // Search context meta directories for the matching context
-        let contexts_dir = docker_dir.join("contexts").join("meta");
-        let entries = std::fs::read_dir(contexts_dir).ok()?;
-        for entry in entries.flatten() {
-            let meta_path = entry.path().join("meta.json");
-            if let Ok(meta_content) = std::fs::read_to_string(&meta_path) {
-                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_content) {
-                    let name = meta.get("Name").and_then(|n| n.as_str()).unwrap_or("");
-                    if name == context_name {
-                        // Extract Docker endpoint host
-                        let host = meta
-                            .get("Endpoints")
-                            .and_then(|e| e.get("docker"))
-                            .and_then(|d| d.get("Host"))
-                            .and_then(|h| h.as_str())?;
-                        let path = host.strip_prefix("unix://").unwrap_or(host);
-                        return Some(PathBuf::from(path));
-                    }
-                }
-            }
+    /// The `DOCKER_HOST` a docker CLI needs to reach the daemon k3dev uses.
+    /// None if it finds that daemon by itself: the CLI knows the selected
+    /// endpoint and the default socket, but not the other well-known ones.
+    pub fn docker_cli_host() -> Result<Option<String>> {
+        if docker_endpoint()?.is_some() {
+            return Ok(None);
         }
+        Ok(Self::local_docker_socket()?
+            .filter(|used| used != Path::new("/var/run/docker.sock"))
+            .map(|used| format!("unix://{}", used.display())))
+    }
 
+    /// The user (uid, gid) who ran k3dev through sudo, if one did.
+    ///
+    /// sudo replaces HOME and most of the environment, so such a process finds
+    /// root's configuration, kubeconfig and Docker endpoint, not that user's.
+    pub fn sudo_caller() -> Option<(u32, u32)> {
+        #[cfg(unix)]
+        {
+            let id = |name: &str| std::env::var(name).ok()?.parse::<u32>().ok();
+            let (uid, gid) = (id("SUDO_UID")?, id("SUDO_GID")?);
+            (nix::unistd::geteuid().is_root() && uid != 0).then_some((uid, gid))
+        }
+        #[cfg(not(unix))]
         None
     }
 
@@ -418,13 +510,13 @@ impl PlatformInfo {
     /// the cluster never answers. Many distributions default to 128, which
     /// is about three clusters. `None` when it fits, or when the limit that
     /// applies is not this machine's (Docker in a VM or on another host).
-    pub fn inotify_shortfall(clusters: usize) -> Option<String> {
+    pub fn inotify_shortfall(clusters: usize, daemon_in_vm: bool) -> Option<String> {
         // Measured on an idle single-node cluster: ~20 for k3s, the rest one
         // per pod container shim, plus what the host itself holds.
         const PER_CLUSTER: u64 = 35;
         const BASELINE: u64 = 20;
 
-        if cfg!(not(target_os = "linux")) || Self::is_docker_remote() {
+        if daemon_in_vm || Self::is_docker_remote() {
             return None;
         }
         let limit: u64 = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_instances")
@@ -444,11 +536,14 @@ impl PlatformInfo {
 
     /// Detect the host's iptables backend mode ("nft" or "legacy").
     /// K3s should use the same mode to avoid invisible rules.
-    /// For remote Docker, returns "legacy" (safe default — local iptables is irrelevant).
-    pub fn detect_iptables_mode() -> &'static str {
-        // Remote Docker: local iptables mode is irrelevant to the remote host
-        if Self::is_docker_remote() {
-            return "legacy";
+    ///
+    /// Empty when the daemon runs on another machine (in a VM or remote), whose
+    /// iptables is not ours. K3s then goes by the rules it finds in its
+    /// container's network namespace, which that daemon put there. No mode is a
+    /// safe guess: a kernel can lack the tables of either.
+    pub fn detect_iptables_mode(daemon_in_vm: bool) -> &'static str {
+        if daemon_in_vm || Self::is_docker_remote() {
+            return "";
         }
         #[cfg(target_os = "linux")]
         {
@@ -475,22 +570,20 @@ impl PlatformInfo {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            "legacy"
+            ""
         }
     }
 
     /// Connect to Docker using the same socket detection logic as DockerManager.
-    /// Checks Docker context and common socket locations, falling back to defaults.
-    pub fn connect_docker() -> Result<Docker, bollard::errors::Error> {
-        // Try the detected socket path first (handles Docker contexts, Desktop, etc.)
-        let socket_path = Self::find_docker_socket_sync();
-        if socket_path.exists() {
+    /// Checks Docker context and common socket locations.
+    pub fn connect_docker() -> Result<Docker> {
+        let url = match docker_network_endpoint() {
+            Some(url) => url,
             // Unversioned requests, as in DockerManager::connect
-            let uri = format!("unix://{}", socket_path.display());
-            return Docker::connect_with_host(&uri);
-        }
-        // Fallback to DOCKER_HOST env var or bollard defaults
-        Docker::connect_with_defaults()
+            None => format!("unix://{}", Self::find_docker_socket_sync()?.display()),
+        };
+        Docker::connect_with_host(&url)
+            .with_context(|| format!("Failed to connect to Docker at {}", url))
     }
 
     /// Check if Docker is available and running.
@@ -555,43 +648,20 @@ impl PlatformInfo {
     /// Find Docker socket path synchronously (for use in spawned tasks).
     /// For remote Docker, returns `/var/run/docker.sock` (the remote host's socket path).
     /// For TCP Docker (local-via-TCP), returns `/var/run/docker.sock` as fallback.
-    pub fn find_docker_socket_sync() -> PathBuf {
+    /// Fails if the selected endpoint cannot be used.
+    pub fn find_docker_socket_sync() -> Result<PathBuf> {
         // Remote Docker: return the standard remote socket path
         if Self::is_docker_remote() {
-            return PathBuf::from("/var/run/docker.sock");
+            return Ok(PathBuf::from("/var/run/docker.sock"));
         }
 
         // TCP Docker (local-via-TCP): no local socket file exists
         if docker_host_tcp_url().is_some() {
-            return PathBuf::from("/var/run/docker.sock");
-        }
-
-        // Check DOCKER_HOST first
-        if let Ok(host) = std::env::var("DOCKER_HOST") {
-            let path = host.strip_prefix("unix://").unwrap_or(&host);
-            let sock = PathBuf::from(path);
-            if sock.exists() {
-                return sock;
-            }
-        }
-
-        // Check Docker context
-        if let Some(sock) = Self::docker_socket_from_context() {
-            if sock.exists() {
-                return sock;
-            }
-        }
-
-        // Try common locations
-        for candidate in Self::docker_socket_candidates() {
-            let sock = PathBuf::from(&candidate);
-            if sock.exists() {
-                return sock;
-            }
+            return Ok(PathBuf::from("/var/run/docker.sock"));
         }
 
         // Fallback to default (DockerManager::new will handle the error)
-        PathBuf::from("/var/run/docker.sock")
+        Ok(Self::local_docker_socket()?.unwrap_or_else(|| PathBuf::from("/var/run/docker.sock")))
     }
 
     /// Get all missing prerequisites
@@ -611,5 +681,211 @@ impl PlatformInfo {
         }
 
         missing
+    }
+}
+
+/// Tests of what the process environment does. The tests of one binary share
+/// that environment, so such a test runs in a process of its own.
+#[cfg(test)]
+pub(crate) mod test_env {
+    const CHILD: &str = "K3DEV_TEST_CHILD";
+
+    /// Run `test`, the calling one, again with `vars` set, and fail if it
+    /// fails there. True in that second run, whose turn it is to test.
+    pub(crate) fn with_vars(test: &str, vars: &[(&str, &str)]) -> bool {
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test, "--exact"])
+            .env(CHILD, "1")
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A docker CLI config directory with two contexts, `current` selected
+    fn docker_dir(test: &str, current: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("k3dev-{}-{}", test, std::process::id()));
+        for (name, host) in [("vm", "unix:///vm/docker.sock"), ("far", "tcp://far:2375")] {
+            let meta = dir.join("contexts").join("meta").join(name);
+            std::fs::create_dir_all(&meta).unwrap();
+            std::fs::write(
+                meta.join("meta.json"),
+                format!(r#"{{"Name":"{name}","Endpoints":{{"docker":{{"Host":"{host}"}}}}}}"#),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("config.json"),
+            format!(r#"{{"currentContext":"{current}"}}"#),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_docker_endpoint_is_selected_in_the_order_of_the_docker_cli() {
+        let dir = docker_dir("endpoint-order", "far");
+        let select = |host: Option<&str>, context: Option<&str>| {
+            select_docker_endpoint(
+                host.map(str::to_string),
+                context.map(str::to_string),
+                Some(dir.clone()),
+            )
+        };
+
+        let selected = |host, context| select(host, context).unwrap().map(|(url, _)| url);
+
+        assert_eq!(
+            selected(Some("unix:///host.sock"), Some("vm")).as_deref(),
+            Some("unix:///host.sock")
+        );
+        assert_eq!(
+            selected(None, Some("vm")).as_deref(),
+            Some("unix:///vm/docker.sock")
+        );
+        assert_eq!(selected(None, None).as_deref(), Some("tcp://far:2375"));
+        // Naming the default context overrides the selected one
+        assert_eq!(selected(None, Some("default")), None);
+        // A context that does not exist is not the same as none
+        let error = select(None, Some("unknown")).unwrap_err().to_string();
+        assert!(error.contains("\"unknown\" named by DOCKER_CONTEXT"));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(selected(None, None), None);
+    }
+
+    #[test]
+    fn a_selected_context_that_does_not_exist_is_an_error() {
+        let dir = docker_dir("endpoint-gone", "removed");
+        let error = select_docker_endpoint(None, None, Some(dir.clone())).unwrap_err();
+        assert!(error.to_string().contains("\"removed\" selected with"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_endpoint_k3dev_cannot_use_is_named_with_the_reason() {
+        for (endpoint, reason) in [
+            ("unix:///nonexistent/docker.sock", "does not exist"),
+            ("/nonexistent/docker.sock", "does not exist"),
+            ("ssh://user@far", "does not support Docker over ssh://"),
+            ("https://far:2376", "does not support Docker over https://"),
+            ("far:2375", "neither"),
+        ] {
+            let error = check_endpoint(endpoint, "DOCKER_HOST").unwrap_err();
+            let error = error.to_string();
+            assert!(
+                error.contains(&format!("DOCKER_HOST is {endpoint}")) && error.contains(reason),
+                "{error}"
+            );
+        }
+        assert!(check_endpoint("tcp://far:2375", "DOCKER_HOST").is_ok());
+        let existing = format!("unix://{}", std::env::temp_dir().display());
+        assert!(check_endpoint(&existing, "DOCKER_HOST").is_ok());
+    }
+
+    /// Whatever sockets this machine has, none of them is used instead
+    #[test]
+    fn no_other_daemon_replaces_the_selected_one() {
+        let host = "unix:///nonexistent/docker.sock";
+        if !test_env::with_vars(
+            "cluster::platform::tests::no_other_daemon_replaces_the_selected_one",
+            &[("DOCKER_HOST", host)],
+        ) {
+            return;
+        }
+        for error in [
+            PlatformInfo::find_docker_socket_sync().unwrap_err(),
+            PlatformInfo::connect_docker().unwrap_err(),
+            PlatformInfo::docker_cli_host().unwrap_err(),
+        ] {
+            assert!(error.to_string().contains(host), "{error}");
+        }
+    }
+
+    #[test]
+    fn os_name_is_the_one_built_for() {
+        assert_eq!(PlatformInfo::os_name().to_lowercase(), std::env::consts::OS);
+    }
+
+    const KERNEL: &str = "6.8.0-100-generic";
+    const MEMORY: i64 = 16 << 30;
+
+    fn other_machine(kernel: Option<&str>, memory: Option<i64>) -> bool {
+        let info = SystemInfo {
+            kernel_version: kernel.map(str::to_string),
+            mem_total: memory,
+            ..Default::default()
+        };
+        PlatformInfo::is_other_machine(&info, Some(KERNEL), Some(MEMORY))
+    }
+
+    #[test]
+    fn a_daemon_is_told_apart_by_kernel_or_memory() {
+        // Native daemon
+        assert!(!other_machine(Some(KERNEL), Some(MEMORY)));
+        // Docker Desktop and Rancher Desktop bring a kernel of their own
+        assert!(other_machine(Some("6.12.5-linuxkit"), Some(4 << 30)));
+        assert!(other_machine(Some("6.6.80-0-virt"), Some(MEMORY)));
+        // Colima's VM can run the very kernel its host does
+        assert!(other_machine(Some(KERNEL), Some(4 << 30)));
+        // Nothing to go by
+        assert!(!other_machine(None, None));
+    }
+
+    #[test]
+    fn mem_total_is_read_in_bytes() {
+        let meminfo = "MemTotal:        6067484 kB\nMemFree:          123456 kB\n";
+        assert_eq!(parse_mem_total(meminfo), Some(6067484 * 1024));
+        assert_eq!(parse_mem_total("MemFree: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn the_mounted_socket_is_one_the_daemon_can_find() {
+        let platform = PlatformInfo {
+            arch: Architecture::Amd64,
+        };
+        let source = |path: &str, in_vm| platform.docker_socket_mount_source(path.as_ref(), in_vm);
+
+        // Native daemon, also one that listens elsewhere
+        assert_eq!(
+            source("/var/run/docker.sock", false),
+            "/var/run/docker.sock"
+        );
+        assert_eq!(
+            source("/var/snap/docker/current/run/docker.sock", false),
+            "/var/snap/docker/current/run/docker.sock"
+        );
+        // A socket forwarded out of a VM: Docker Desktop on Linux and macOS,
+        // Colima, Rancher Desktop
+        for path in [
+            "/home/u/.docker/desktop/docker.sock",
+            "/Users/u/.docker/run/docker.sock",
+            "/home/u/.config/colima/default/docker.sock",
+            "/home/u/.rd/docker.sock",
+            "/var/run/docker.sock",
+        ] {
+            assert_eq!(source(path, true), "/var/run/docker.sock");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn settings_of_this_machine_are_not_taken_for_those_of_a_vm() {
+        // More clusters than any limit has room for
+        assert_eq!(PlatformInfo::inotify_shortfall(usize::MAX >> 8, true), None);
+        assert_eq!(PlatformInfo::detect_iptables_mode(true), "");
     }
 }

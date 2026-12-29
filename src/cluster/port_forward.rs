@@ -100,33 +100,15 @@ impl PortForwardDetector {
             _ => return forwards,
         };
 
-        let mut current_pid: u32 = 0;
-        let mut current_cmd = String::new();
-
-        for line in output.lines() {
-            if let Some(pid_str) = line.strip_prefix('p') {
-                current_pid = pid_str.parse().unwrap_or(0);
-            } else if let Some(cmd) = line.strip_prefix('c') {
-                current_cmd = cmd.to_string();
-            } else if let Some(name) = line.strip_prefix('n') {
-                // name format: "host:port" e.g. "*:8080" or "127.0.0.1:8080"
-                if !is_k8s_related_process(&current_cmd) {
-                    continue;
-                }
-                if let Some(port_str) = name.rsplit(':').next() {
-                    if let Ok(port) = port_str.parse::<u16>() {
-                        // Read full cmdline from /proc equivalent on macOS (ps)
-                        let cmdline = get_process_cmdline_macos(current_pid).await;
-                        let cmd_to_parse = if cmdline.is_empty() {
-                            current_cmd.clone()
-                        } else {
-                            cmdline
-                        };
-                        if let Some(pf) = parse_k8s_port_forward(&cmd_to_parse, port) {
-                            forwards.push(pf);
-                        }
-                    }
-                }
+        for (pid, cmd, port) in parse_lsof_listeners(&output) {
+            if !is_k8s_related_process(&cmd) {
+                continue;
+            }
+            // Read full cmdline from /proc equivalent on macOS (ps)
+            let cmdline = get_process_cmdline_macos(pid).await;
+            let cmd_to_parse = if cmdline.is_empty() { cmd } else { cmdline };
+            if let Some(pf) = parse_k8s_port_forward(&cmd_to_parse, port) {
+                forwards.push(pf);
             }
         }
 
@@ -198,6 +180,34 @@ fn extract_deployment_name(pod_name: &str) -> String {
 struct ListeningSocket {
     port: u16,
     inode: u64,
+}
+
+/// Parse `lsof -F pcn` output into (pid, command, port), one per process and
+/// port: a process listening on both IPv4 and IPv6 holds a socket for each.
+#[cfg(any(target_os = "macos", test))]
+fn parse_lsof_listeners(output: &str) -> Vec<(u32, String, u16)> {
+    let mut listeners = Vec::new();
+    let mut current_pid: u32 = 0;
+    let mut current_cmd = String::new();
+
+    for line in output.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            current_pid = pid_str.parse().unwrap_or(0);
+        } else if let Some(cmd) = line.strip_prefix('c') {
+            current_cmd = cmd.to_string();
+        } else if let Some(name) = line.strip_prefix('n') {
+            // name format: "host:port" e.g. "*:8080", "127.0.0.1:8080" or "[::1]:8080"
+            let port = name.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+            if let Some(port) = port {
+                let listener = (current_pid, current_cmd.clone(), port);
+                if !listeners.contains(&listener) {
+                    listeners.push(listener);
+                }
+            }
+        }
+    }
+
+    listeners
 }
 
 /// Get full command line for a process on macOS via `ps`
@@ -294,32 +304,39 @@ async fn map_sockets_to_processes(sockets: &[ListeningSocket]) -> Vec<(u16, u32,
             continue;
         }
 
-        // Scan fd directory for socket links
-        let fd_dir = path.join("fd");
-        if let Ok(mut fd_entries) = tokio::fs::read_dir(&fd_dir).await {
-            while let Ok(Some(fd_entry)) = fd_entries.next_entry().await {
-                if let Ok(link) = tokio::fs::read_link(fd_entry.path()).await {
-                    let link_str = link.to_string_lossy();
-                    // Socket links look like: socket:[12345]
-                    if link_str.starts_with("socket:[") {
-                        if let Some(inode_str) = link_str
-                            .strip_prefix("socket:[")
-                            .and_then(|s| s.strip_suffix(']'))
-                        {
-                            if let Ok(inode) = inode_str.parse::<u64>() {
-                                if let Some(&port) = inode_to_port.get(&inode) {
-                                    results.push((port, pid, cmdline.clone()));
-                                    break; // Found a match for this process
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for port in listening_ports(&path, &inode_to_port).await {
+            results.push((port, pid, cmdline.clone()));
         }
     }
 
     results
+}
+
+/// The ports a process listens on, from the socket links in its `fd` directory.
+/// Each once: listening on both IPv4 and IPv6 takes a socket for each.
+#[cfg(target_os = "linux")]
+async fn listening_ports(
+    process: &std::path::Path,
+    inode_to_port: &std::collections::HashMap<u64, u16>,
+) -> std::collections::BTreeSet<u16> {
+    let mut ports = std::collections::BTreeSet::new();
+    let Ok(mut fd_entries) = tokio::fs::read_dir(process.join("fd")).await else {
+        return ports;
+    };
+    while let Ok(Some(fd_entry)) = fd_entries.next_entry().await {
+        let Ok(link) = tokio::fs::read_link(fd_entry.path()).await else {
+            continue;
+        };
+        // Socket links look like: socket:[12345]
+        let port = link
+            .to_string_lossy()
+            .strip_prefix("socket:[")
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|inode| inode.parse::<u64>().ok())
+            .and_then(|inode| inode_to_port.get(&inode).copied());
+        ports.extend(port);
+    }
+    ports
 }
 
 /// Check if a process cmdline indicates it's k8s-related
@@ -446,6 +463,57 @@ mod tests {
         ));
         assert!(is_k8s_related_process("ktunnel expose myapp 8080:80"));
         assert!(!is_k8s_related_process("nginx -g daemon off"));
+    }
+
+    #[test]
+    fn ipv4_and_ipv6_listeners_of_a_process_are_one() {
+        let output = "p71\nckubectl\nf8\nn127.0.0.1:8080\nf9\nn[::1]:8080\nf10\nn127.0.0.1:9090\n\
+                      p72\nckubectl\nf8\nn127.0.0.1:8443\n";
+        let kubectl = || "kubectl".to_string();
+        assert_eq!(
+            parse_lsof_listeners(output),
+            [
+                (71, kubectl(), 8080),
+                (71, kubectl(), 9090),
+                (72, kubectl(), 8443)
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_process_lists_every_port_it_listens_on_once() {
+        let sockets: Vec<_> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let mut expected: Vec<u16> = sockets
+            .iter()
+            .map(|s| s.local_addr().unwrap().port())
+            .collect();
+        // The same port on IPv6 as well, where the machine has it
+        let _v6 = std::net::TcpListener::bind(("::1", expected[0]));
+
+        // Tests running alongside have listeners in this process too
+        let inode_to_port = get_listening_sockets_linux()
+            .await
+            .into_iter()
+            .filter(|s| expected.contains(&s.port))
+            .map(|s| (s.inode, s.port))
+            .collect();
+        let ports = listening_ports(std::path::Path::new("/proc/self"), &inode_to_port).await;
+        expected.sort_unstable();
+        assert!(ports.iter().eq(&expected), "{ports:?} != {expected:?}");
+    }
+
+    #[test]
+    fn several_mappings_of_one_command_keep_their_remote_ports() {
+        let cmdline = "kubectl port-forward svc/web 18080:80 18443:443";
+        let remotes = [18080, 18443].map(|port| {
+            let forward = parse_k8s_port_forward(cmdline, port).unwrap();
+            (forward.local_port, forward.remote_port, forward.target)
+        });
+        let target = || "svc/web".to_string();
+        assert_eq!(remotes, [(18080, 80, target()), (18443, 443, target())]);
     }
 
     #[test]

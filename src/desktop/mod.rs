@@ -26,6 +26,7 @@ use gpui::{
 };
 use tokio::sync::mpsc;
 
+use crate::config::{InfrastructureConfig, LoggingConfig};
 use crate::ui::components::ClusterAction;
 use app::{NeedsWindow, Workspace};
 use instance::{Launch, Request};
@@ -76,7 +77,13 @@ pub fn run(runtime: tokio::runtime::Handle, config: Option<&Path>) -> Result<()>
     // code shells out to docker/kubectl, so add the usual install locations.
     extend_path();
 
-    let loaded = backend::load_config(config);
+    let loaded = backend::load_config(config).inspect_err(|e| {
+        // A launcher shows nobody what is printed. Where to log is part of the
+        // config that did not load, so this goes to the default log file.
+        let cluster = InfrastructureConfig::default().cluster_name;
+        let _ = crate::logging::init_logging(&LoggingConfig::default(), &cluster);
+        tracing::error!("Failed to open the desktop app: {:#}", e);
+    })?;
     let request = Request::new(loaded.path.as_deref().map(absolute));
     let (tx, mut launches) = mpsc::unbounded_channel();
     match instance::claim(&request) {
@@ -133,8 +140,9 @@ pub fn run(runtime: tokio::runtime::Handle, config: Option<&Path>) -> Result<()>
         let _ = workspace_slot.set(workspace.clone());
         if let Err(e) = open_window(&workspace, cx) {
             eprintln!("Failed to open window: {:#}", e);
-            cx.quit();
-            return;
+            tracing::error!("Failed to open window: {:#}", e);
+            // Not `quit`: that ends the process as if all went well
+            std::process::exit(1);
         }
         cx.activate(true);
 

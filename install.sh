@@ -43,7 +43,8 @@ detect_arch() {
 # Check if musl libc (Linux only)
 is_musl() {
     if command -v ldd >/dev/null 2>&1; then
-        ldd --version 2>&1 | grep -qi musl && return 0
+        # Not a pipe: musl's ldd exits 1 here, which pipefail would report
+        [[ "$(ldd --version 2>&1)" == *musl* ]] && return 0
     fi
     # Check if /lib/ld-musl exists
     [ -f /lib/ld-musl-*.so.1 ] && return 0
@@ -73,14 +74,15 @@ has_graphical_session() {
     [[ "$(detect_os)" == "macos" ]] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]
 }
 
-# Get latest release version
+# Get latest release version, from where the "latest" page redirects to:
+# GitHub's API allows only a few anonymous requests per hour and address
 get_latest_version() {
-    local version
-    version=$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/')
-    if [ -z "$version" ]; then
-        error "Failed to get latest version"
-    fi
-    echo "$version"
+    local latest="https://github.com/${REPO}/releases/latest" url
+    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "$latest") || error "Failed to open ${latest}"
+    case "$url" in
+        */releases/tag/*) echo "${url##*/}" ;;
+        *) error "Failed to get latest version: ${latest} leads to ${url}" ;;
+    esac
 }
 
 # Download a release asset into $tmp_dir and verify its checksum
@@ -181,7 +183,11 @@ install() {
         "${INSTALL_DIR}/${BINARY_NAME}" desktop --install || warn "Could not add the launcher entry"
         echo ""
     fi
-    info "Run 'k3dev' in a terminal for the TUI, or 'k3dev desktop' for the desktop app"
+    if [ -z "$variant" ]; then
+        info "Run 'k3dev' in a terminal for the TUI, or 'k3dev desktop' for the desktop app"
+    else
+        info "Run 'k3dev' in a terminal for the TUI"
+    fi
     info "Run 'k3dev --help' for the headless commands"
 }
 

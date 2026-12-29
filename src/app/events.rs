@@ -49,6 +49,8 @@ impl App {
                 token.cancel();
                 self.output.add_warning("Cancelling...");
                 self.is_executing = false;
+            } else if self.cancel_capture() {
+                self.output.add_warning("Cancelling...");
             } else {
                 self.should_quit = true;
             }
@@ -698,9 +700,8 @@ impl App {
                 self.update_pod_highlights();
             }
             FocusArea::PodStats => {
-                let old_pod = self.pod_stats.selected_pod().map(|p| p.name.clone());
                 self.pod_stats.scroll_up();
-                self.refresh_detail_on_pod_change(old_pod);
+                self.refresh_detail_on_pod_change();
             }
             FocusArea::ActionBar => {}
         }
@@ -717,7 +718,6 @@ impl App {
                 self.update_pod_highlights();
             }
             FocusArea::PodStats => {
-                let old_pod = self.pod_stats.selected_pod().map(|p| p.name.clone());
                 // Halve visible height when detail panel is open
                 let full_height = self
                     .current_layout
@@ -730,7 +730,7 @@ impl App {
                     full_height
                 };
                 self.pod_stats.scroll_down(visible);
-                self.refresh_detail_on_pod_change(old_pod);
+                self.refresh_detail_on_pod_change();
             }
             FocusArea::ActionBar => {}
         }
@@ -811,18 +811,9 @@ impl App {
     }
 
     /// If detail panel is open and pod selection changed, reload content
-    fn refresh_detail_on_pod_change(&mut self, old_pod: Option<String>) {
+    fn refresh_detail_on_pod_change(&mut self) {
         if self.pod_detail_panel.is_open() {
-            let new_pod = self.pod_stats.selected_pod();
-            if new_pod.map(|p| &p.name) != old_pod.as_ref() {
-                if let Some(pod) = new_pod {
-                    let name = pod.name.clone();
-                    let ns = pod.namespace.clone();
-                    let tab = self.pod_detail_panel.active_tab();
-                    self.pod_detail_panel.open(name, ns, tab);
-                    self.load_active_tab();
-                }
-            }
+            self.ensure_detail_panel_synced();
         }
     }
 

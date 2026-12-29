@@ -2,7 +2,6 @@ pub(crate) mod config;
 pub(crate) mod config_registry;
 pub mod diagnostics;
 pub(crate) mod docker;
-#[cfg(target_os = "macos")]
 pub mod docker_relay;
 mod ingress;
 pub(crate) mod k3s;
@@ -21,21 +20,55 @@ pub use docker::ContainerRunConfig;
 pub use docker::{ContainerPullProgress, ContainerStats, DockerManager, PullPhase};
 pub use ingress::{
     HostsUpdateResult, IngressEntry, IngressHealthChecker, IngressHealthStatus, IngressManager,
+    ASKING_FOR_ROOT,
 };
 pub(crate) use k3s::ensure_agent;
 pub use k3s::{ClusterStatus, K3sManager};
+#[cfg(test)]
+pub(crate) use platform::test_env;
 pub use platform::PlatformInfo;
 pub use port_forward::PortForwardDetector;
 pub use router::{RouterManager, ROUTER_CONTAINER};
 pub use traefik::TraefikManager;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use crate::config::HookEvent;
 use crate::hooks::HookExecutor;
 use crate::ui::components::OutputLine;
+
+/// What a start sets up around a cluster that is already usable: the shared
+/// router, and the background deployment of Traefik with the hooks after it.
+#[derive(Default)]
+struct Services {
+    router_failure: Option<String>,
+    deployment: Option<JoinHandle<Result<()>>>,
+}
+
+impl Services {
+    /// Wait for the deployment to end; an error names everything that failed.
+    /// The details, which can run over several lines, are in the output by then.
+    async fn wait(self) -> Result<()> {
+        let mut failures = Vec::from_iter(self.router_failure);
+        if let Some(deployment) = self.deployment {
+            let result = deployment
+                .await
+                .context("Service deployment broke off")
+                .and_then(|deployed| deployed);
+            if let Err(e) = result {
+                failures.push(format!("{:#}", e));
+            }
+        }
+        if !failures.is_empty() {
+            let summaries: Vec<&str> = failures.iter().filter_map(|f| f.lines().next()).collect();
+            anyhow::bail!("{}", summaries.join("; "));
+        }
+        Ok(())
+    }
+}
 
 /// Unified cluster manager that orchestrates all cluster operations
 pub struct ClusterManager {
@@ -44,6 +77,7 @@ pub struct ClusterManager {
     ingress: IngressManager,
     router: RouterManager,
     platform: PlatformInfo,
+    services: Services,
 }
 
 impl ClusterManager {
@@ -64,7 +98,29 @@ impl ClusterManager {
             ingress,
             router,
             platform,
+            services: Services::default(),
         })
+    }
+
+    /// Make sure there is a Docker daemon to act on. `new` tolerates a missing
+    /// one, so that the status can be asked for without it.
+    async fn connect(&mut self) -> Result<()> {
+        if self.k3s.is_none() {
+            self.k3s = Some(K3sManager::new(Arc::clone(&self.config)).await?);
+        }
+        if let Some(k3s) = &self.k3s {
+            k3s.ensure_docker().await?;
+        }
+        Ok(())
+    }
+
+    /// Wait for what the last `start` left running in the background, and fail
+    /// if any of it, or the router, failed. The cluster itself is up either way.
+    ///
+    /// For callers that report one final result. The interactive ones follow
+    /// the output instead.
+    pub async fn wait_for_services(&mut self) -> Result<()> {
+        std::mem::take(&mut self.services).wait().await
     }
 
     /// Get cluster status
@@ -76,32 +132,41 @@ impl ClusterManager {
         }
     }
 
-    /// Start the cluster and all services
-    pub async fn start(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
-        // Ensure K3sManager is available
-        if self.k3s.is_none() {
-            match K3sManager::new(Arc::clone(&self.config)).await {
-                Ok(mgr) => self.k3s = Some(mgr),
-                Err(e) => {
-                    let _ = output_tx
-                        .send(OutputLine::error(format!(
-                            "Failed to initialize cluster manager: {:#}",
-                            e
-                        )))
-                        .await;
-                    return Ok(());
-                }
-            }
+    /// Fail where `start` would refuse before it creates anything, for callers
+    /// that keep something of their own once a start goes ahead
+    pub async fn ensure_can_start(&mut self) -> Result<()> {
+        self.connect().await?;
+        if let Some(k3s) = &self.k3s {
+            k3s.docker.check_engine().await?;
         }
+        Ok(())
+    }
+
+    /// Start the cluster and all services.
+    ///
+    /// Returns once the cluster is usable, with Traefik still being deployed.
+    /// `wait_for_services` tells how that, and the router setup, ended.
+    pub async fn start(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
+        self.connect().await?;
+        self.services = Services::default();
+        // An interactive app keeps its config over a destroy, which gave the
+        // index back
+        registry::reserve_index(&self.config.cluster_name, self.config.cluster_index)?;
 
         // Start k3s cluster (core components only)
-        let outcome = if let Some(k3s) = &mut self.k3s {
-            k3s.start(output_tx.clone()).await?
-        } else {
-            let _ = output_tx
-                .send(OutputLine::error("Failed to initialize cluster manager"))
-                .await;
-            return Ok(());
+        let k3s = self
+            .k3s
+            .as_mut()
+            .context("Failed to initialize cluster manager")?;
+        let is_new = k3s.get_status().await == ClusterStatus::NotCreated;
+        let outcome = match k3s.start(output_tx.clone()).await {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if is_new {
+                    k3s.report_leftovers(&output_tx).await;
+                }
+                return Err(e);
+            }
         };
 
         // Bring the shared front router in line with what is actually running.
@@ -117,9 +182,9 @@ impl ClusterManager {
                     .ensure(&k3s.docker, &self.config, &output_tx)
                     .await
                 {
-                    let _ = output_tx
-                        .send(OutputLine::error(format!("Router setup failed: {:#}", e)))
-                        .await;
+                    let failure = format!("Router setup failed: {:#}", e);
+                    let _ = output_tx.send(OutputLine::error(failure.clone())).await;
+                    self.services.router_failure = Some(failure);
                 }
             }
         }
@@ -141,16 +206,15 @@ impl ClusterManager {
         let tx = output_tx.clone();
 
         // Spawn background task for Traefik deployment and post-deployment tasks
-        tokio::spawn(async move {
+        self.services.deployment = Some(tokio::spawn(async move {
             // Deploy Traefik
-            if let Err(e) = traefik_manager.deploy(tx.clone()).await {
-                let _ = tx
-                    .send(OutputLine::error(format!(
-                        "Traefik deployment failed: {}",
-                        e
-                    )))
-                    .await;
-                return;
+            if let Err(e) = traefik_manager
+                .deploy(tx.clone())
+                .await
+                .context("Traefik deployment failed")
+            {
+                let _ = tx.send(OutputLine::error(format!("{:#}", e))).await;
+                return Err(e);
             }
 
             // Execute on_services_deployed hooks
@@ -163,11 +227,10 @@ impl ClusterManager {
                 if let Err(e) = hook_executor
                     .execute_hooks(HookEvent::OnServicesDeployed, tx.clone())
                     .await
+                    .context("Hook execution failed")
                 {
-                    let _ = tx
-                        .send(OutputLine::error(format!("Hook execution failed: {}", e)))
-                        .await;
-                    return;
+                    let _ = tx.send(OutputLine::error(format!("{:#}", e))).await;
+                    return Err(e);
                 }
             }
 
@@ -211,7 +274,7 @@ impl ClusterManager {
                                     .await
                                 {
                                     let _ = tx
-                                        .send(OutputLine::error(format!(
+                                        .send(OutputLine::warning(format!(
                                             "Hook execution failed: {}",
                                             e
                                         )))
@@ -239,7 +302,11 @@ impl ClusterManager {
                     }
                 }
             }
-        });
+
+            // A snapshot only speeds up later starts, so failing to take one,
+            // or its hooks, is not a failure of this start
+            Ok(())
+        }));
 
         let _ = output_tx
             .send(OutputLine::success("Cluster started successfully!"))
@@ -248,7 +315,8 @@ impl ClusterManager {
     }
 
     /// Stop the cluster
-    pub async fn stop(&self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
+    pub async fn stop(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
+        self.connect().await?;
         if let Some(k3s) = &self.k3s {
             // Drop the router entry first so it stops advertising a backend that
             // is about to disappear; `start` re-registers it.
@@ -262,7 +330,6 @@ impl ClusterManager {
                 }
             }
             k3s.stop(output_tx).await?;
-            #[cfg(target_os = "macos")]
             docker_relay::remove_if_idle(&k3s.docker).await;
         }
         Ok(())
@@ -271,7 +338,6 @@ impl ClusterManager {
     /// Restart the cluster
     pub async fn restart(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
         self.stop(output_tx.clone()).await?;
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         self.start(output_tx).await
     }
 
@@ -282,6 +348,8 @@ impl ClusterManager {
         output_tx: mpsc::Sender<OutputLine>,
         delete_snapshots: bool,
     ) -> Result<()> {
+        self.connect().await?;
+
         // Skip Traefik uninstall - resources live inside k3s container which is being deleted
         // This saves ~2-3 seconds since we don't need to wait for K8s API calls
 
@@ -299,7 +367,6 @@ impl ClusterManager {
                 }
             }
             k3s.delete(output_tx.clone(), delete_snapshots).await?;
-            #[cfg(target_os = "macos")]
             docker_relay::remove_if_idle(&k3s.docker).await;
         }
 
@@ -310,7 +377,8 @@ impl ClusterManager {
     }
 
     /// Delete all snapshot images
-    pub async fn delete_snapshots(&self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
+    pub async fn delete_snapshots(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
+        self.connect().await?;
         if let Some(k3s) = &self.k3s {
             k3s.delete_snapshots(&output_tx).await?;
         }
@@ -321,7 +389,9 @@ impl ClusterManager {
     pub async fn info(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
         // Platform info
         let _ = output_tx.send(OutputLine::info("=== Platform ===")).await;
-        let _ = output_tx.send(OutputLine::info("OS: Linux")).await;
+        let _ = output_tx
+            .send(OutputLine::info(format!("OS: {}", PlatformInfo::os_name())))
+            .await;
         let _ = output_tx
             .send(OutputLine::info(format!("Arch: {:?}", self.platform.arch)))
             .await;
@@ -338,6 +408,7 @@ impl ClusterManager {
         }
 
         // K3s info
+        self.connect().await?;
         if let Some(k3s) = &mut self.k3s {
             k3s.info(output_tx.clone()).await?;
         }
@@ -346,5 +417,54 @@ impl ClusterManager {
         self.ingress.show_hosts(output_tx).await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn services(router_failure: Option<&str>, deployment: Result<()>) -> Services {
+        Services {
+            router_failure: router_failure.map(str::to_string),
+            deployment: Some(tokio::spawn(async move { deployment })),
+        }
+    }
+
+    #[tokio::test]
+    async fn services_that_came_up_are_a_success() {
+        assert!(services(None, Ok(())).wait().await.is_ok());
+        // An action that deploys nothing has nothing to wait for
+        assert!(Services::default().wait().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn every_service_failure_is_named() {
+        let hook = anyhow::anyhow!("Hook 'x' failed").context("Hook execution failed");
+        let e = services(Some("Router setup failed\n\nTo fix: ..."), Err(hook))
+            .wait()
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "Router setup failed; Hook execution failed: Hook 'x' failed"
+        );
+
+        let e = services(Some("Router setup failed"), Ok(()))
+            .wait()
+            .await
+            .unwrap_err();
+        assert_eq!(e.to_string(), "Router setup failed");
+    }
+
+    #[tokio::test]
+    async fn a_deployment_that_never_finished_is_a_failure() {
+        let deployment = tokio::spawn(std::future::pending::<Result<()>>());
+        deployment.abort();
+        let services = Services {
+            router_failure: None,
+            deployment: Some(deployment),
+        };
+        assert!(services.wait().await.is_err());
     }
 }

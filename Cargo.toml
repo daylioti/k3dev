@@ -128,7 +128,7 @@ strip = true
 panic = "abort"
 opt-level = 3
 
-# gpui 0.2.2 with four changes, all for Linux, and without the examples:
+# gpui 0.2.2 with four changes for Linux, one for macOS, and without the examples:
 # - Its Wayland client unwrapped the keyboard state when a compositor sent
 #   modifiers or keys before a usable keymap (wlroots does while its seat has
 #   no keyboard), aborting the app at startup. That input is now ignored until
@@ -145,6 +145,9 @@ opt-level = 3
 # - A window can be activated with a token that a launcher or panel handed
 #   over; Wayland compositors may refuse one the app got for itself
 #   (src/window.rs, src/platform.rs, src/platform/linux/wayland/window.rs).
+# - On macOS, opening a window without a Metal device ended the process with
+#   only a log line. It is now an error, which the app can report
+#   (src/platform/mac/platform.rs).
 # Two float literals are also typed as f32 (src/taffy.rs): newer compilers
 # warn that the fallback they relied on is going away.
 # Drop the fork once a release on crates.io covers them.

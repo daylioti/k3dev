@@ -166,6 +166,11 @@ impl PodDetailPanel {
         self.is_open
     }
 
+    /// Whether the panel is open for this pod
+    pub fn shows(&self, pod_name: &str, namespace: &str) -> bool {
+        self.is_open && self.pod_name == pod_name && self.namespace == namespace
+    }
+
     /// Switch to a specific tab (does NOT trigger data load — App does that)
     pub fn set_tab(&mut self, tab: DetailTab) {
         self.active_tab = tab;
@@ -536,7 +541,8 @@ impl PodDetailPanel {
         let pod_volumes: Vec<&PvcInfo> = self
             .volume_entries
             .iter()
-            .filter(|v| v.pods.iter().any(|p| p == &self.pod_name))
+            // A claim is only ever used by pods of its own namespace
+            .filter(|v| v.namespace == self.namespace && v.pods.contains(&self.pod_name))
             .collect();
 
         if pod_volumes.is_empty() {
@@ -810,5 +816,34 @@ fn format_elapsed(duration: &chrono::Duration) -> String {
         format!("{}m{}s", secs / 60, secs % 60)
     } else {
         format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_volumes_tab_leaves_out_claims_of_a_pod_of_that_name_elsewhere() {
+        let claim = |namespace: &str, name: &str| PvcInfo {
+            name: name.into(),
+            namespace: namespace.into(),
+            capacity_bytes: 0,
+            used_bytes: None,
+            phase: "Bound".into(),
+            storage_class: String::new(),
+            pods: vec!["db-0".into()],
+        };
+        let mut panel = PodDetailPanel::with_theme(Theme::default());
+        panel.open("db-0".into(), "staging".into(), DetailTab::Volumes);
+        panel.set_volume_entries(vec![claim("prod", "theirs"), claim("staging", "ours")]);
+
+        let shown: String = panel
+            .build_volumes_lines()
+            .iter()
+            .map(|line| line.to_string())
+            .collect();
+        assert!(shown.contains("ours"), "{}", shown);
+        assert!(!shown.contains("theirs"), "{}", shown);
     }
 }

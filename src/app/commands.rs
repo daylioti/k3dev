@@ -12,7 +12,7 @@ use crate::cluster::config::K3S_API_PORT;
 use crate::cluster::diagnostics::{run_all_diagnostics, run_preflight_checks};
 use crate::cluster::ClusterStatus;
 use crate::cluster::DockerManager;
-use crate::cluster::{ClusterManager, HostsUpdateResult, IngressManager};
+use crate::cluster::{ClusterManager, HostsUpdateResult, IngressManager, ASKING_FOR_ROOT};
 use crate::commands::{CommandContext, PaletteCommandId};
 use crate::config::{
     get_exec_placeholders, substitute_exec_inputs, CommandEntry, ExecutionTarget, InputDefinition,
@@ -80,7 +80,11 @@ impl App {
     pub(super) fn open_cluster_switcher(&mut self) {
         let current = self.cluster_config.cluster_name.clone();
 
-        let mut recorded: Vec<_> = crate::cluster::config_registry::all().into_iter().collect();
+        let (recorded, unusable) = match crate::cluster::config_registry::all() {
+            Ok(recorded) => (recorded, None),
+            Err(e) => (Default::default(), Some(format!("{:#}", e))),
+        };
+        let mut recorded: Vec<_> = recorded.into_iter().collect();
         // Most recently opened first — the cluster you were just on is the one
         // you are most likely to bounce back to.
         recorded.sort_by_key(|a| std::cmp::Reverse(a.1.last_used));
@@ -98,6 +102,9 @@ impl App {
             .collect();
 
         self.cluster_switcher.set_entries(entries);
+        if let Some(message) = unusable {
+            self.cluster_switcher.set_message(message);
+        }
         self.mode = AppMode::ClusterSwitch;
 
         if let Some(docker) = self.ensure_docker_manager() {
@@ -141,10 +148,10 @@ impl App {
         // Parse the target config before tearing anything down, so a typo in a
         // YAML file cannot drop the user out of the TUI.
         let name = entry.name.clone();
-        if let Err(e) = crate::config::ConfigLoader::new(path.to_str()).load() {
+        if let Err(e) = crate::config::ConfigLoader::new(Some(&path.to_string_lossy())).load() {
             tracing::warn!(cluster = %name, "cluster switch rejected: {:#}", e);
             self.cluster_switcher
-                .set_message(format!("Cannot open '{}': {}", name, e));
+                .set_message(format!("Cannot open '{}': {:#}", name, e));
             return;
         }
 
@@ -304,15 +311,17 @@ impl App {
                 // have to go with it. The cluster is already gone at this point:
                 // anything blocking the rewrite is news, not a failed destroy.
                 if matches!(action, ClusterAction::Destroy { .. }) && action_result.is_ok() {
-                    let mut ingress_manager = IngressManager::for_cluster(&hosts_config);
-                    let note = match ingress_manager.update_hosts(Some(hosts_tx.clone())).await {
+                    let ingress_manager = IngressManager::for_cluster(&hosts_config);
+                    let note = match ingress_manager.remove_hosts(Some(hosts_tx.clone())).await {
                         Ok(HostsUpdateResult::NeedsSudo { .. }) => Some(
-                            "/etc/hosts still lists this cluster — run the /etc/hosts update as root to drop its entries".to_string(),
+                            "/etc/hosts still lists this cluster — run the /etc/hosts update to drop its entries".to_string(),
                         ),
-                        Ok(HostsUpdateResult::ReadOnly { .. }) => Some(
-                            "/etc/hosts is read-only — drop this cluster's entries in your system config".to_string(),
-                        ),
-                        Ok(_) => None,
+                        Ok(result) => {
+                            for line in result.report() {
+                                let _ = hosts_tx.send(line).await;
+                            }
+                            None
+                        }
                         Err(e) => Some(format!("Skipped /etc/hosts update: {}", e)),
                     };
                     if let Some(note) = note {
@@ -320,7 +329,7 @@ impl App {
                     }
                 }
 
-                action_result.map_err(|e| format!("Error: {}", e))
+                action_result.map_err(|e| format!("Error: {:#}", e))
             })
             .await;
         });
@@ -538,12 +547,16 @@ impl App {
             ctx.execute(move |_output_tx| async move {
                 let mut ingress_manager = IngressManager::for_cluster(&config);
                 let result = ingress_manager
-                    .update_hosts(Some(tx))
+                    .update_hosts(Some(tx.clone()))
                     .await
                     .map_err(|e| format!("Failed to update /etc/hosts: {}", e))?;
 
+                for line in result.report() {
+                    let _ = tx.send(line).await;
+                }
                 // If sudo is needed, send message back to main thread for interactive handling
-                if let HostsUpdateResult::NeedsSudo { content, count } = result {
+                if let HostsUpdateResult::NeedsSudo { content, count, .. } = result {
+                    let _ = tx.send(OutputLine::info(ASKING_FOR_ROOT)).await;
                     let _ = message_tx
                         .send(AppMessage::NeedsSudoHostsWrite { content, count })
                         .await;
@@ -756,8 +769,15 @@ impl App {
 
     /// Run preflight checks (can run without a started cluster)
     pub(super) fn run_preflight_check(&mut self) {
-        self.diagnostics_overlay.reset();
         self.mode = AppMode::Diagnostics;
+        self.spawn_preflight_check();
+    }
+
+    /// Run the preflight checks for the stopped screen. Whatever is open over
+    /// it stays open: it may be the output of the command that stopped the
+    /// cluster.
+    pub(super) fn spawn_preflight_check(&mut self) {
+        self.diagnostics_overlay.reset();
 
         let message_tx = self.message_tx.clone();
         let cluster_config = Arc::clone(&self.cluster_config);
@@ -778,7 +798,7 @@ impl App {
                 self.pod_detail_panel
                     .set_volume_entries(self.volume_entries_cache.clone());
                 self.load_active_tab();
-            } else if self.pod_detail_panel.pod_name() != name {
+            } else if !self.pod_detail_panel.shows(&name, &ns) {
                 // Pod changed (e.g. pod list shifted) — refresh
                 let tab = self.pod_detail_panel.active_tab();
                 self.pod_detail_panel.open(name, ns, tab);
@@ -803,7 +823,7 @@ impl App {
         if let Some(pod) = self.pod_stats.selected_pod() {
             let name = pod.name.clone();
             let ns = pod.namespace.clone();
-            if !self.pod_detail_panel.is_open() || self.pod_detail_panel.pod_name() != name {
+            if !self.pod_detail_panel.shows(&name, &ns) {
                 self.pod_detail_panel.open(name, ns, tab);
             } else {
                 self.pod_detail_panel.set_tab(tab);
@@ -822,7 +842,12 @@ impl App {
             DetailTab::Logs => self.load_detail_logs(&pod_name, &namespace),
             DetailTab::Describe => self.load_detail_describe(&pod_name, &namespace),
             DetailTab::Timeline => self.load_detail_timeline(&pod_name, &namespace),
-            DetailTab::Volumes => self.update_detail_panel_volumes(),
+            DetailTab::Volumes => {
+                self.update_detail_panel_volumes();
+                if self.volume_stats_stale {
+                    self.spawn_volume_stats_check();
+                }
+            }
             DetailTab::Shell => self.activate_shell_tab(),
             // Capture tab is non-loading: it shows live state owned by
             // pod_detail_panel.capture_state(). User explicitly starts a
@@ -849,7 +874,7 @@ impl App {
         if !self.pod_detail_panel.is_open() {
             return;
         }
-        if self.pod_detail_panel.capture_state().running {
+        if self.capture_running() {
             return;
         }
         let pod = self.pod_detail_panel.pod_name().to_string();
@@ -871,6 +896,7 @@ impl App {
             crate::capture::default_output_path(&self.config.capture.output_dir, &target);
         let spec = crate::capture::CaptureSpec {
             target,
+            k3s_container: self.cluster_config.container_name.clone(),
             cgroup_root: self.cluster_config.cgroup_root(),
             output_path: output_path.clone(),
             image: self.config.capture.image.clone(),
@@ -882,21 +908,25 @@ impl App {
 
         self.pod_detail_panel.capture_started(output_path.clone());
         let cancel = CancellationToken::new();
-        self.cancel_token = Some(cancel.clone());
         let msg_tx = self.message_tx.clone();
 
-        tokio::spawn(async move {
-            if let Err(e) =
-                crate::capture::start_capture(spec, docker, msg_tx.clone(), cancel).await
-            {
-                let _ = msg_tx
-                    .send(AppMessage::CaptureFailed(format!(
-                        "Failed to start capture: {}",
-                        e
-                    )))
-                    .await;
+        let token = cancel.clone();
+        let task = tokio::spawn(async move {
+            match crate::capture::start_capture(spec, docker, msg_tx.clone(), token).await {
+                Ok(capture) => {
+                    let _ = capture.await;
+                }
+                Err(e) => {
+                    let _ = msg_tx
+                        .send(AppMessage::CaptureFailed(format!(
+                            "Failed to start capture: {}",
+                            e
+                        )))
+                        .await;
+                }
             }
         });
+        self.capture_task = Some((cancel, task));
 
         self.output
             .add_info(format!("Capture started → {}", output_path.display()));
@@ -904,13 +934,53 @@ impl App {
 
     /// Stop the in-progress capture for the displayed pod.
     pub(super) fn stop_pod_capture(&mut self) {
-        if !self.pod_detail_panel.capture_state().running {
+        if self.cancel_capture() {
+            self.output.add_info("Stopping capture…");
+        }
+    }
+
+    /// Whether a capture has not cleaned up after itself yet
+    fn capture_running(&self) -> bool {
+        self.capture_task
+            .as_ref()
+            .is_some_and(|(_, task)| !task.is_finished())
+    }
+
+    /// Tell a running capture to end. False when there is none, or it was
+    /// told already.
+    pub(super) fn cancel_capture(&self) -> bool {
+        match &self.capture_task {
+            Some((cancel, _)) if self.capture_running() && !cancel.is_cancelled() => {
+                cancel.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// End a running capture and wait for its container to be gone, which
+    /// takes this process. For when the app is about to go away.
+    pub async fn finish_capture(&mut self) {
+        let Some((cancel, mut task)) = self.capture_task.take() else {
             return;
+        };
+        cancel.cancel();
+        let ended = async {
+            loop {
+                tokio::select! {
+                    _ = &mut task => break,
+                    // Nobody else reads these any more, and the capture
+                    // must not block on a full channel
+                    _ = self.message_rx.recv() => {}
+                }
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(15), ended)
+            .await
+            .is_err()
+        {
+            tracing::error!(target: "capture", "Gave up waiting for the capture to end");
         }
-        if let Some(token) = self.cancel_token.take() {
-            token.cancel();
-        }
-        self.output.add_info("Stopping capture…");
     }
 
     /// Open the most recent capture file in Wireshark via xdg-open / open.

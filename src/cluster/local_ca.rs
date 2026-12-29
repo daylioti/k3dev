@@ -333,7 +333,7 @@ struct LinuxStore {
 }
 
 /// Anchor locations by distribution family, checked in order.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 const LINUX_STORES: &[(&str, LinuxStore)] = &[
     (
         "/etc/ca-certificates/trust-source/anchors",
@@ -356,7 +356,23 @@ const LINUX_STORES: &[(&str, LinuxStore)] = &[
             update: "update-ca-trust",
         },
     ),
+    (
+        "/etc/pki/trust/anchors",
+        LinuxStore {
+            anchor: "/etc/pki/trust/anchors/k3dev-local-ca.pem",
+            update: "update-ca-certificates",
+        },
+    ),
 ];
+
+/// The store of the machine whose directories `is_dir` answers for.
+#[cfg(any(target_os = "linux", test))]
+fn linux_store(is_dir: impl Fn(&str) -> bool) -> Option<&'static LinuxStore> {
+    LINUX_STORES
+        .iter()
+        .find(|(dir, _)| is_dir(dir))
+        .map(|(_, store)| store)
+}
 
 /// System CA bundles the anchors are compiled into, across distributions.
 #[cfg(target_os = "linux")]
@@ -499,10 +515,7 @@ async fn run_interactive(argv: &[String], output_tx: &mpsc::Sender<OutputLine>) 
 
 /// Directory holding the root CA shared by all clusters.
 fn ca_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".k3dev")
-        .join("ca")
+    super::ClusterConfig::state_dir().join("ca")
 }
 
 /// Path of the root CA certificate.
@@ -663,9 +676,7 @@ async fn trust_command(ca_path: &Path, ca_der: &[u8]) -> Option<Vec<String>> {
     #[cfg(target_os = "linux")]
     {
         let _ = ca_der;
-        let (_, store) = LINUX_STORES
-            .iter()
-            .find(|(dir, _)| Path::new(dir).is_dir())?;
+        let store = linux_store(|dir| Path::new(dir).is_dir())?;
         Some(linux_trust_command(ca_path, store, is_root()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -745,24 +756,45 @@ pub(crate) async fn ensure_trusted(
     status
 }
 
-/// A command a user can run to trust the CA by hand.
+/// How a user can trust the CA by hand: a command, or what to do where the
+/// trust store is not known.
 pub(crate) fn manual_trust_hint(ca_path: &Path) -> String {
-    if cfg!(target_os = "macos") {
+    #[cfg(target_os = "macos")]
+    {
         format!(
             "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '{}'",
             ca_path.display()
         )
-    } else if cfg!(target_os = "linux") {
-        format!(
-            "sudo cp '{}' /usr/local/share/ca-certificates/k3dev-local-ca.crt && sudo update-ca-certificates",
-            ca_path.display()
-        )
-    } else {
-        format!(
-            "add {} to the system's trusted root certificates",
-            ca_path.display()
-        )
     }
+    #[cfg(target_os = "linux")]
+    {
+        linux_trust_hint(ca_path, linux_store(|dir| Path::new(dir).is_dir()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        unknown_store_hint(ca_path)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_trust_hint(ca_path: &Path, store: Option<&LinuxStore>) -> String {
+    match store {
+        Some(store) => format!(
+            "sudo cp '{}' {} && sudo {}",
+            ca_path.display(),
+            store.anchor,
+            store.update
+        ),
+        None => unknown_store_hint(ca_path),
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn unknown_store_hint(ca_path: &Path) -> String {
+    format!(
+        "add {} to the system's trusted root certificates",
+        ca_path.display()
+    )
 }
 
 /// NSS nickname the CA is stored under.
@@ -1237,6 +1269,44 @@ mod tests {
                 store.update.to_string()
             ]
         );
+    }
+
+    #[test]
+    fn linux_hint_names_the_store_of_the_distribution() {
+        let ca = Path::new("/home/u/.k3dev/ca/rootCA.pem");
+        for (dir, anchor, update) in [
+            (
+                "/usr/local/share/ca-certificates",
+                "/usr/local/share/ca-certificates/k3dev-local-ca.crt",
+                "update-ca-certificates",
+            ),
+            (
+                "/etc/pki/ca-trust/source/anchors",
+                "/etc/pki/ca-trust/source/anchors/k3dev-local-ca.pem",
+                "update-ca-trust",
+            ),
+            (
+                "/etc/ca-certificates/trust-source/anchors",
+                "/etc/ca-certificates/trust-source/anchors/k3dev-local-ca.crt",
+                "update-ca-trust",
+            ),
+            (
+                "/etc/pki/trust/anchors",
+                "/etc/pki/trust/anchors/k3dev-local-ca.pem",
+                "update-ca-certificates",
+            ),
+        ] {
+            assert_eq!(
+                linux_trust_hint(ca, linux_store(|d| d == dir)),
+                format!("sudo cp '{}' {anchor} && sudo {update}", ca.display())
+            );
+        }
+    }
+
+    #[test]
+    fn linux_hint_names_no_command_for_an_unknown_store() {
+        let hint = linux_trust_hint(Path::new("/ca.pem"), linux_store(|_| false));
+        assert!(hint.contains("/ca.pem") && !hint.contains("sudo"), "{hint}");
     }
 
     #[tokio::test]

@@ -1,11 +1,12 @@
 use anyhow::{anyhow, Result};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 
-use super::config::ClusterConfig;
+use super::config::{ClusterConfig, NODEPORT_HTTP, NODEPORT_HTTPS};
+use super::docker::DockerManager;
 use super::kube_ops::KubeOps;
 use super::local_ca;
 use crate::ui::components::OutputLine;
@@ -180,8 +181,8 @@ spec:
       dashboard:
         enabled: false
 "#,
-            http_port = crate::cluster::config::NODEPORT_HTTP,
-            https_port = crate::cluster::config::NODEPORT_HTTPS,
+            http_port = NODEPORT_HTTP,
+            https_port = NODEPORT_HTTPS,
         );
 
         // Apply via kube API
@@ -214,38 +215,62 @@ spec:
         self.kube_ops.apply_yaml(&route).await
     }
 
-    /// Wait for Traefik deployment to be ready
-    async fn wait_for_traefik(&mut self, output_tx: &mpsc::Sender<OutputLine>) -> Result<()> {
+    /// Wait until Traefik answers on the cluster's HTTP port.
+    ///
+    /// Asked there and not of the API: after a restart, or a start from a
+    /// snapshot, the API goes on listing the pods as they were before, ready,
+    /// until the kubelet reports again. An answer takes a ready pod and its
+    /// route through the Service, which is all the router needs too.
+    async fn wait_for_traefik(&self, output_tx: &mpsc::Sender<OutputLine>) -> Result<()> {
         let _ = output_tx
             .send(OutputLine::info("Waiting for Traefik to be ready..."))
             .await;
 
-        let timeout_secs = 180;
-        let start = std::time::Instant::now();
+        let docker = DockerManager::from_default_socket()?;
+        let timeout = Duration::from_secs(180);
+        let start = Instant::now();
+        let mut last_progress_report = Instant::now();
 
-        while start.elapsed().as_secs() < timeout_secs {
-            match self
-                .kube_ops
-                .get_deployment_ready_replicas("traefik", "kube-system")
-                .await
-            {
-                Ok(replicas) if replicas > 0 => return Ok(()),
-                _ => {}
+        while start.elapsed() < timeout {
+            if self.traefik_answers(&docker).await {
+                return Ok(());
             }
 
-            if start.elapsed().as_secs().is_multiple_of(30) && start.elapsed().as_secs() > 0 {
+            if last_progress_report.elapsed() >= Duration::from_secs(30) {
                 let _ = output_tx
                     .send(OutputLine::info(format!(
                         "Still waiting for Traefik... ({}/{}s)",
                         start.elapsed().as_secs(),
-                        timeout_secs
+                        timeout.as_secs()
                     )))
                     .await;
+                last_progress_report = Instant::now();
             }
 
-            sleep(Duration::from_secs(2)).await;
+            sleep(Duration::from_millis(250)).await;
         }
 
-        Err(anyhow!("Timeout waiting for Traefik"))
+        Err(anyhow!(
+            "Traefik did not become ready within {}s",
+            timeout.as_secs()
+        ))
+    }
+
+    /// Whether anything answers HTTP on the NodePort the router forwards to. A
+    /// 404 will do: that is Traefik without a route for the request.
+    ///
+    /// Runs inside the cluster's container, whose address the host cannot
+    /// always reach, and which publishes no HTTP port when there is a router.
+    async fn traefik_answers(&self, docker: &DockerManager) -> bool {
+        let request = format!(
+            "wget -S -T 1 -Y off -O /dev/null http://{}:{}/ 2>&1 | grep -q HTTP/",
+            self.config.container_name, NODEPORT_HTTP
+        );
+        let command = ["sh", "-c", &request];
+        let exec = docker.exec_in_container(&self.config.container_name, &command);
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), exec).await,
+            Ok(Ok(_))
+        )
     }
 }

@@ -3,37 +3,44 @@
 //! Runs cluster actions and pod operations directly in the terminal,
 //! printing colored output instead of rendering the TUI.
 
+use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-use crate::cluster::{ClusterConfig, ClusterManager, IngressManager};
+use crate::cluster::{
+    ClusterConfig, ClusterManager, HostsUpdateResult, IngressManager, ASKING_FOR_ROOT,
+};
 use crate::config::global::{self, CopyState, GlobalConfig};
-use crate::config::{expand_home, local_config_file, ConfigLoader, RefreshConfig};
+use crate::config::{
+    expand_home, local_config_file, named_config_path, ConfigLoader, InfrastructureConfig,
+    RefreshConfig,
+};
 use crate::k8s::K8sClient;
 use crate::ui::components::{ClusterAction, OutputLine, OutputType};
 
 /// Load config and build a ClusterConfig arc
 pub(crate) fn load_cluster_config(
     config_path: Option<&str>,
-) -> (crate::config::Config, Arc<ClusterConfig>) {
-    let (config, cluster_config, _) = load_cluster_config_with_path(config_path);
-    (config, cluster_config)
+) -> Result<(crate::config::Config, Arc<ClusterConfig>)> {
+    let (config, cluster_config, _) =
+        load_cluster_config_with_path(config_path, ClusterConfig::try_from)?;
+    Ok((config, cluster_config))
 }
 
 /// Like `load_cluster_config`, plus the config file the loader resolved —
-/// `None` when no file was found and the defaults are in use.
+/// `None` when no file was found and the defaults are in use. `build` is
+/// `ClusterConfig::try_from`, or `registered` for what brings the cluster up.
 fn load_cluster_config_with_path(
     config_path: Option<&str>,
-) -> (crate::config::Config, Arc<ClusterConfig>, Option<PathBuf>) {
-    let loader = ConfigLoader::new(config_path);
-    let (config, config_file_path) = loader
-        .load_with_path()
-        .map(|(c, p)| (c, Some(p)))
-        .unwrap_or_default();
+    build: fn(InfrastructureConfig) -> Result<ClusterConfig>,
+) -> Result<(crate::config::Config, Arc<ClusterConfig>, Option<PathBuf>)> {
+    let (config, config_file_path) = ConfigLoader::new(config_path).load_with_path()?;
 
     let kubeconfig = if config.cluster.kubeconfig.is_empty() {
         None
@@ -46,12 +53,12 @@ fn load_cluster_config_with_path(
         Some(config.cluster.context.clone())
     };
     let cluster_config = Arc::new(
-        ClusterConfig::from(config.infrastructure.clone())
+        build(config.infrastructure.clone())?
             .with_hooks(config.hooks.clone())
             .with_k8s_config(kubeconfig, context),
     );
 
-    (config, cluster_config, config_file_path)
+    Ok((config, cluster_config, config_file_path))
 }
 
 /// Create a K8sClient bound to the configured cluster's kubeconfig context.
@@ -59,14 +66,33 @@ fn load_cluster_config_with_path(
 /// Goes through `ClusterConfig` rather than reading `cluster.context` directly,
 /// so the per-cluster context derived from `cluster_name` applies when the user
 /// has not pinned one.
-async fn create_k8s_client(config_path: Option<&str>) -> Result<K8sClient> {
-    let (_, cluster_config) = load_cluster_config(config_path);
-
+async fn create_k8s_client(cluster_config: &ClusterConfig) -> Result<K8sClient> {
     K8sClient::new(
         cluster_config.kubeconfig.as_deref(),
         cluster_config.context.as_deref(),
     )
     .await
+}
+
+/// `kubectl` bound to the configured cluster, by the same kubeconfig file and
+/// context as `create_k8s_client`. Left to itself it follows `KUBECONFIG` and
+/// the user's current context, which may be another cluster's.
+fn kubectl(cluster_config: &ClusterConfig) -> Result<std::process::Command> {
+    // An empty setting counts as none, as it does for the client
+    let kubeconfig = cluster_config.kubeconfig.as_deref();
+    let kubeconfig = match kubeconfig.filter(|path| !path.is_empty()) {
+        Some(path) => expand_home(Path::new(path))?,
+        None => ClusterConfig::kubeconfig_path(),
+    };
+    let mut command = std::process::Command::new("kubectl");
+    command.arg("--kubeconfig").arg(kubeconfig);
+    // As in `cluster_client_config`: no proxy between k3dev and its cluster
+    command.env("NO_PROXY", "*");
+    let context = cluster_config.context.as_deref();
+    if let Some(context) = context.filter(|context| !context.is_empty()) {
+        command.args(["--context", context]);
+    }
+    Ok(command)
 }
 
 /// Settle which config `k3dev start` runs against, before anything starts: the
@@ -75,20 +101,24 @@ async fn create_k8s_client(config_path: Option<&str>) -> Result<K8sClient> {
 /// copy added or, once the user agrees, updated; a start from a copy runs from
 /// the directory it was copied from.
 ///
-/// Returns the config file to start, absolute; `None` leaves the lookup to the
-/// loader, as before global copies existed.
-pub fn prepare_start(config_path: Option<&str>, cluster: Option<&str>) -> Result<Option<String>> {
+/// Returns the config file to start, absolute, and the global copy to save when
+/// the start goes ahead. No file leaves the lookup to the loader, as before
+/// global copies existed.
+pub fn prepare_start(
+    config_path: Option<&str>,
+    cluster: Option<&str>,
+) -> Result<(Option<String>, Option<GlobalCopy>)> {
     let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
     let path = match (config_path, cluster) {
         (Some(_), Some(_)) => bail!("Give either --config or a cluster name, not both"),
-        (Some(path), None) => expand_home(Path::new(path))?,
+        (Some(path), None) => named_config_path(Path::new(path))?,
         (None, Some(name)) => named_global_config(name)?,
         (None, None) => match local_config_file() {
             Some(path) => path,
             None => match pick_global_config(interactive)? {
                 Some(path) => path,
-                None => return Ok(None),
+                None => return Ok((None, None)),
             },
         },
     };
@@ -101,18 +131,19 @@ pub fn prepare_start(config_path: Option<&str>, cluster: Option<&str>) -> Result
     let content = std::fs::read_to_string(&path)
         .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
+    let mut copy = None;
     if let Some(source) = global::source_of(&content) {
         run_from(&source);
     } else if !global::is_global(&path) {
-        sync_global_copy(
+        copy = plan_global_copy(
             &path,
             &config.infrastructure.cluster_name,
-            &content,
+            content,
             interactive,
         );
     }
 
-    Ok(Some(path_str))
+    Ok((Some(path_str), copy))
 }
 
 /// The global config defining the cluster `name`
@@ -191,31 +222,36 @@ fn pick_global_config(interactive: bool) -> Result<Option<PathBuf>> {
 /// Keep the global copy of a project's config current: add it when the
 /// cluster has none, and replace one that differs once the user agrees.
 /// Never fails the start: the copy is a convenience for later starts.
-fn sync_global_copy(path: &Path, cluster_name: &str, content: &str, interactive: bool) {
-    let Some(dir) = global::store_dir() else {
-        return;
-    };
+///
+/// Returns the copy to save, if any. That waits until the start goes ahead: one
+/// that is refused creates no cluster for the copy to start again.
+fn plan_global_copy(
+    path: &Path,
+    cluster_name: &str,
+    content: String,
+    interactive: bool,
+) -> Option<GlobalCopy> {
+    let dir = global::store_dir()?;
     let Some(copy) = global::copy_path(&dir, cluster_name) else {
         print_output_line(&OutputLine::warning(format!(
             "Cluster name '{}' cannot name a file, so this config gets no global copy",
             cluster_name
         )));
-        return;
+        return None;
     };
 
-    let (other_source, changes) = match global::compare(&copy, path, content) {
-        CopyState::Current => return,
+    let (other_source, changes) = match global::compare(&copy, path, &content) {
+        CopyState::Current => return None,
         CopyState::Missing => {
-            save_global_copy(
-                &copy,
-                path,
+            return Some(GlobalCopy {
+                copy,
+                source: path.to_path_buf(),
                 content,
-                &format!(
+                done: format!(
                     "Saved a global copy of this config: `k3dev start {}` now starts it from any directory",
                     cluster_name
                 ),
-            );
-            return;
+            });
         }
         CopyState::Differs {
             other_source,
@@ -250,27 +286,41 @@ fn sync_global_copy(path: &Path, cluster_name: &str, content: &str, interactive:
             "{}. Not updated: there is no terminal to confirm it on.",
             difference
         )));
-        return;
+        return None;
     }
 
     eprintln!("{}.", difference);
     let question = format!("Update {} with this config? [Y/n]: ", tilde(&copy));
     let agreed = prompt(&question)
         .is_some_and(|answer| matches!(answer.to_lowercase().as_str(), "" | "y" | "yes"));
-    if agreed {
-        save_global_copy(&copy, path, content, "Updated the global config");
-    } else {
+    if !agreed {
         print_output_line(&OutputLine::info("Kept the global config as it was"));
+        return None;
     }
+    Some(GlobalCopy {
+        copy,
+        source: path.to_path_buf(),
+        content,
+        done: "Updated the global config".to_string(),
+    })
 }
 
-fn save_global_copy(copy: &Path, source: &Path, content: &str, done: &str) {
-    match global::save(copy, source, content) {
-        Ok(()) => print_output_line(&OutputLine::info(format!("{} ({})", done, tilde(copy)))),
-        Err(e) => print_output_line(&OutputLine::warning(format!(
-            "Failed to save the global config: {:#}",
-            e
-        ))),
+/// A global copy of a config, to be saved once the start goes ahead
+pub struct GlobalCopy {
+    copy: PathBuf,
+    source: PathBuf,
+    content: String,
+    /// What to say once it is saved
+    done: String,
+}
+
+impl GlobalCopy {
+    fn save(&self) {
+        let line = match global::save(&self.copy, &self.source, &self.content) {
+            Ok(()) => OutputLine::info(format!("{} ({})", self.done, tilde(&self.copy))),
+            Err(e) => OutputLine::warning(format!("Failed to save the global config: {:#}", e)),
+        };
+        print_output_line(&line);
     }
 }
 
@@ -320,27 +370,24 @@ fn tilde(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// Run a cluster action headlessly, printing output to stdout.
+/// Run a cluster action headlessly, printing output to stdout. A start saves
+/// `global_copy` unless it is refused.
 /// Returns the process exit code (0 = success, 1 = failure).
-pub async fn run_cli_action(action: ClusterAction, config_path: Option<&str>) -> Result<i32> {
-    let (config, cluster_config, config_file_path) = load_cluster_config_with_path(config_path);
+pub async fn run_cli_action(
+    action: ClusterAction,
+    config_path: Option<&str>,
+    global_copy: Option<GlobalCopy>,
+) -> Result<i32> {
+    let brings_up = matches!(action, ClusterAction::Start | ClusterAction::Restart);
+    let build = if brings_up {
+        ClusterConfig::registered
+    } else {
+        ClusterConfig::try_from
+    };
+    let (config, cluster_config, config_file_path) =
+        load_cluster_config_with_path(config_path, build)?;
 
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
-
-    // Actions that bring the cluster up remember its config, as opening the TUI
-    // does, so the TUI switcher can open a cluster that was started from here.
-    // Recorded before the action runs: the name → file link holds either way,
-    // and a start that times out can still leave the container running.
-    if matches!(action, ClusterAction::Start | ClusterAction::Restart) {
-        if let Some(path) = &config_file_path {
-            crate::cluster::config_registry::record(
-                &cluster_config.cluster_name,
-                path,
-                &cluster_config.domain,
-                cluster_config.api_port,
-            );
-        }
-    }
 
     let refresh_config = RefreshConfig::default();
     let timeout = refresh_config.cluster_operation_timeout;
@@ -350,9 +397,30 @@ pub async fn run_cli_action(action: ClusterAction, config_path: Option<&str>) ->
     // The action takes ownership of the config; /etc/hosts needs it afterwards
     let hosts_config = Arc::clone(&cluster_config);
 
-    // Spawn the cluster action
-    let action_handle = tokio::spawn(async move {
-        let mut manager = ClusterManager::new(cluster_config).await?;
+    let run = async move {
+        let mut manager = ClusterManager::new(Arc::clone(&cluster_config)).await?;
+
+        // Actions that bring the cluster up remember its config, as opening the
+        // TUI does, so the TUI switcher can open a cluster that was started from
+        // here. Not for a start that is refused, which creates no cluster, but
+        // before the action runs: one that fails or times out later can still
+        // leave the container running.
+        if brings_up {
+            manager.ensure_can_start().await?;
+            if let Some(path) = &config_file_path {
+                if let Err(e) = crate::cluster::config_registry::record(
+                    &cluster_config.cluster_name,
+                    path,
+                    &cluster_config.domain,
+                    cluster_config.api_port,
+                ) {
+                    print_output_line(&OutputLine::warning(format!("{:#}", e)));
+                }
+            }
+            if let Some(copy) = global_copy {
+                copy.save();
+            }
+        }
 
         match action {
             ClusterAction::Start => manager.start(output_tx).await,
@@ -362,8 +430,9 @@ pub async fn run_cli_action(action: ClusterAction, config_path: Option<&str>) ->
             ClusterAction::Info => manager.info(output_tx).await,
             ClusterAction::DeleteSnapshots => manager.delete_snapshots(output_tx).await,
             ClusterAction::Diagnostics | ClusterAction::PreflightCheck => unreachable!(),
-        }
-    });
+        }?;
+        anyhow::Ok(manager)
+    };
 
     // Print output lines as they arrive
     let printer = tokio::spawn(async move {
@@ -372,40 +441,70 @@ pub async fn run_cli_action(action: ClusterAction, config_path: Option<&str>) ->
         }
     });
 
-    // Wait for action with timeout
-    let result = tokio::time::timeout(timeout, action_handle).await;
-
-    // Wait for remaining output to flush
-    let _ = printer.await;
-
-    match result {
-        Ok(Ok(Ok(()))) => {
+    match run_with_limit(timeout, run, printer).await {
+        Ok(mut manager) => {
             // /etc/hosts follows the cluster: a start publishes this cluster's
             // ingress hosts, a destroy drops them. Needing root for that is
             // information — the action itself already succeeded, so it never
             // changes the exit code.
             if matches!(action, ClusterAction::Start | ClusterAction::Destroy { .. }) {
-                if let Err(e) = update_hosts_reporting(hosts_config).await {
-                    print_output_line(&OutputLine::info(format!(
+                let destroyed = matches!(action, ClusterAction::Destroy { .. });
+                match sync_hosts(hosts_config, destroyed).await {
+                    Ok(result) => {
+                        let command = update_hosts_command(config_path);
+                        report_hosts(&result, Some(&command));
+                    }
+                    Err(e) => print_output_line(&OutputLine::info(format!(
                         "Skipped /etc/hosts update: {}",
                         e
-                    )));
+                    ))),
                 }
+            }
+            // The cluster is up, but a start also promised what goes around it
+            if let Err(e) = manager.wait_for_services().await {
+                print_output_line(&OutputLine::error(format!(
+                    "Error: the cluster is running, but its setup did not finish: {:#}",
+                    e
+                )));
+                return Ok(1);
             }
             print_output_line(&OutputLine::success("Done."));
             Ok(0)
         }
-        Ok(Ok(Err(e))) => {
-            print_output_line(&OutputLine::error(format!("Error: {}", e)));
+        Err(e) => {
+            tracing::error!("{:#}", e);
+            print_output_line(&OutputLine::error(format!("Error: {:#}", e)));
             Ok(1)
         }
-        Ok(Err(e)) => {
-            print_output_line(&OutputLine::error(format!("Task panicked: {}", e)));
-            Ok(1)
+    }
+}
+
+/// Run `action` for at most `limit`, and wait until `printer` has printed what
+/// it said. One that takes longer is dropped where it stands, which also kills
+/// a hook it is waiting for.
+async fn run_with_limit<T: Send + 'static>(
+    limit: Duration,
+    action: impl Future<Output = Result<T>> + Send + 'static,
+    mut printer: JoinHandle<()>,
+) -> Result<T> {
+    // In a task of its own, so that a panic is reported like any other failure
+    let result = tokio::spawn(tokio::time::timeout(limit, action))
+        .await
+        .context("Task panicked")?;
+    match result {
+        Ok(result) => {
+            let _ = printer.await;
+            result
         }
         Err(_) => {
-            print_output_line(&OutputLine::error("Operation timed out"));
-            Ok(1)
+            // A process the hook started can outlive it and hold on to the
+            // output, so only what was said before is waited for
+            let _ = tokio::time::timeout(Duration::from_secs(1), &mut printer).await;
+            printer.abort();
+            bail!(
+                "The operation was stopped after its limit of {}s",
+                limit.as_secs()
+            )
         }
     }
 }
@@ -415,7 +514,7 @@ pub async fn run_cli_diagnostics(config_path: Option<&str>) -> Result<i32> {
     use crate::app::AppMessage;
     use crate::cluster::diagnostics::{run_all_diagnostics, DiagnosticStatus};
 
-    let (config, cluster_config) = load_cluster_config(config_path);
+    let (config, cluster_config) = load_cluster_config(config_path)?;
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
 
     let (tx, mut rx) = mpsc::channel::<AppMessage>(100);
@@ -542,7 +641,7 @@ pub async fn run_cli_preflight(config_path: Option<&str>) -> Result<i32> {
     use crate::app::AppMessage;
     use crate::cluster::diagnostics::{run_preflight_checks, DiagnosticStatus};
 
-    let (config, cluster_config) = load_cluster_config(config_path);
+    let (config, cluster_config) = load_cluster_config(config_path)?;
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
 
     let (tx, mut rx) = mpsc::channel::<AppMessage>(100);
@@ -597,7 +696,9 @@ pub async fn run_cli_preflight(config_path: Option<&str>) -> Result<i32> {
                         }
                         println!(
                             "  \x1b[31m✗\x1b[0m {}{}\n    \x1b[31m{}\x1b[0m",
-                            result.name, duration, reason
+                            result.name,
+                            duration,
+                            reason.replace('\n', "\n    ")
                         );
                         printed_count = i + 1;
                     }
@@ -666,10 +767,10 @@ pub async fn run_cli_preflight(config_path: Option<&str>) -> Result<i32> {
 /// within budget, 1 otherwise. With no running cluster it reports the
 /// cluster-independent phases and exits 0 (nothing to fail).
 pub async fn run_cli_bench(config_path: Option<&str>, json: bool) -> Result<i32> {
-    let (config, _cluster_config) = load_cluster_config(config_path);
+    let (config, _cluster_config) = load_cluster_config(config_path)?;
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
 
-    let report = crate::bench::run_bench(config_path).await;
+    let report = crate::bench::run_bench(config_path).await?;
 
     if json {
         println!("{}", report.to_json());
@@ -680,31 +781,54 @@ pub async fn run_cli_bench(config_path: Option<&str>, json: bool) -> Result<i32>
     Ok(if report.passed { 0 } else { 1 })
 }
 
-/// Update /etc/hosts with ingress entries
+/// Update /etc/hosts with ingress entries, through sudo when the file needs it
 pub async fn run_cli_update_hosts(config_path: Option<&str>) -> Result<i32> {
-    let (config, cluster_config) = load_cluster_config(config_path);
+    let (config, cluster_config) = load_cluster_config(config_path)?;
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
 
-    update_hosts_reporting(cluster_config).await
+    let result = match sync_hosts(cluster_config, false).await {
+        Ok(HostsUpdateResult::NeedsSudo {
+            content,
+            count,
+            advice,
+        }) => {
+            print_output_line(&OutputLine::info(ASKING_FOR_ROOT));
+            match write_hosts_with_sudo(&content).await {
+                Ok(()) => HostsUpdateResult::WrittenDirectly { count },
+                Err(e) => {
+                    print_output_line(&OutputLine::warning(format!("{:#}", e)));
+                    HostsUpdateResult::NeedsSudo {
+                        content,
+                        count,
+                        advice,
+                    }
+                }
+            }
+        }
+        Ok(result) => result,
+        Err(e) => {
+            print_output_line(&OutputLine::error(format!("Error: {:#}", e)));
+            return Ok(1);
+        }
+    };
+    Ok(report_hosts(&result, None))
 }
 
-/// Bring /etc/hosts in line with one cluster's ingresses and print the outcome.
-///
-/// Returns the exit code the standalone `update-hosts` command reports: 1 when
-/// the write could not happen unattended. Callers that only piggyback on a
-/// cluster action ignore it, since the action itself succeeded.
-async fn update_hosts_reporting(cluster_config: Arc<ClusterConfig>) -> Result<i32> {
-    use crate::cluster::HostsUpdateResult;
-
-    // Only this cluster's lines are ours to suggest; the file also carries the
-    // other clusters' blocks, which are already in place.
-    let hosts_marker = cluster_config.hosts_marker();
-
+/// Bring /etc/hosts in line with one cluster's ingresses, as far as that works
+/// without root. A `destroyed` cluster has none left and is not asked.
+async fn sync_hosts(
+    cluster_config: Arc<ClusterConfig>,
+    destroyed: bool,
+) -> Result<HostsUpdateResult> {
     let (output_tx, mut output_rx) = mpsc::channel::<OutputLine>(100);
 
     let update_handle = tokio::spawn(async move {
         let mut ingress_manager = IngressManager::for_cluster(&cluster_config);
-        ingress_manager.update_hosts(Some(output_tx)).await
+        if destroyed {
+            ingress_manager.remove_hosts(Some(output_tx)).await
+        } else {
+            ingress_manager.update_hosts(Some(output_tx)).await
+        }
     });
 
     // Print output as it arrives
@@ -714,62 +838,100 @@ async fn update_hosts_reporting(cluster_config: Arc<ClusterConfig>) -> Result<i3
         }
     });
 
-    let result = update_handle.await??;
+    let result = update_handle.await?;
     let _ = printer.await;
+    result
+}
 
+/// Write /etc/hosts as root. Only the write runs under sudo: k3dev itself would
+/// find root's kubeconfig and configuration there instead of the user's.
+pub(crate) async fn write_hosts_with_sudo(content: &str) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    // No intermediate file that another local user could swap. sudo asks for
+    // the password on the terminal, not on stdin.
+    let mut child = tokio::process::Command::new("sudo")
+        .args(["-p", "Password to update /etc/hosts: ", "tee", "/etc/hosts"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .context("Failed to run sudo")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A refused password closes the pipe; the exit status reports that
+        let _ = stdin.write_all(content.as_bytes()).await;
+    }
+    let status = child.wait().await.context("Failed to wait for sudo")?;
+    anyhow::ensure!(status.success(), "sudo did not write /etc/hosts");
+    Ok(())
+}
+
+/// The command line that updates /etc/hosts for the cluster of `config_path`,
+/// with k3dev called the way it was called now
+fn update_hosts_command(config_path: Option<&str>) -> String {
+    let program = std::env::args()
+        .next()
+        .unwrap_or_else(|| "k3dev".to_string());
+    match config_path {
+        Some(path) => format!("{} -c '{}' update-hosts", program, path),
+        None => format!("{} update-hosts", program),
+    }
+}
+
+/// Print the outcome of an /etc/hosts update. `command` is what to run where
+/// root is needed, if that has not been tried yet.
+///
+/// Returns the exit code the standalone `update-hosts` command reports: 1 when
+/// the file was not written. Callers that only piggyback on a cluster action
+/// ignore it, since the action itself succeeded.
+fn report_hosts(result: &HostsUpdateResult, command: Option<&str>) -> i32 {
     match result {
-        HostsUpdateResult::NoUpdateNeeded => {
-            println!("\x1b[32m✓ This cluster's /etc/hosts entries are up to date\x1b[0m");
-            Ok(0)
-        }
-        HostsUpdateResult::WrittenDirectly { count } => {
-            if count == 0 {
-                println!("\x1b[32m✓ Removed this cluster's /etc/hosts entries\x1b[0m");
-            } else {
-                println!("\x1b[32m✓ Updated /etc/hosts with {} entries\x1b[0m", count);
+        HostsUpdateResult::NoUpdateNeeded { .. } | HostsUpdateResult::WrittenDirectly { .. } => {
+            for line in result.report() {
+                println!("\x1b[32m✓ {}\x1b[0m", line.content);
             }
-            Ok(0)
+            0
         }
-        HostsUpdateResult::NeedsSudo { content, count } => {
-            if count == 0 {
+        HostsUpdateResult::NeedsSudo { count, advice, .. } => {
+            if *count == 0 {
                 // The cluster is gone but its lines are still there
                 println!(
                     "\x1b[33m⚠ Need elevated privileges to drop this cluster's /etc/hosts entries\x1b[0m"
                 );
+            } else {
                 println!(
-                    "Run `update-hosts` as root, or remove the lines marked {} yourself",
-                    hosts_marker
+                    "\x1b[33m⚠ Need elevated privileges to write {} entries to /etc/hosts\x1b[0m",
+                    count
                 );
-                return Ok(1);
             }
-            println!(
-                "\x1b[33m⚠ Need elevated privileges to write {} entries to /etc/hosts\x1b[0m",
-                count
-            );
-            println!("Run with sudo or manually add the following:");
+            if let Some(command) = command {
+                println!("Run this, which asks for sudo:");
+                println!();
+                println!("  {}", command);
+                println!();
+            }
+            println!("To do it by hand:");
             println!();
-            // Extract just the k3dev entries from content
-            for line in content.lines() {
-                if line.contains(&hosts_marker) {
-                    println!("  {}", line);
-                }
+            for line in advice {
+                println!("{}", line);
             }
-            Ok(1)
+            1
         }
-        HostsUpdateResult::ReadOnly { entries } => {
-            println!("\x1b[33m⚠ /etc/hosts is read-only. Add these entries manually:\x1b[0m");
+        HostsUpdateResult::ReadOnly { advice } => {
+            println!("\x1b[33m⚠ /etc/hosts is read-only\x1b[0m");
             println!();
-            for entry in &entries {
-                println!("  {}", entry);
+            for line in advice {
+                println!("{}", line);
             }
-            Ok(1)
+            1
         }
     }
 }
 
 /// List pods with status
 pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) -> Result<i32> {
-    let k8s_client = match create_k8s_client(config_path).await {
+    let (_, cluster_config) = load_cluster_config(config_path)?;
+    let k8s_client = match create_k8s_client(&cluster_config).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("\x1b[31mFailed to connect to cluster: {}\x1b[0m", e);
@@ -797,6 +959,7 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
     println!("{}", "-".repeat(90));
 
     let mut total = 0;
+    let mut failed = false;
     for ns in &namespaces {
         match k8s_client.list_pods(ns, None).await {
             Ok(pods) => {
@@ -824,6 +987,7 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
                 }
             }
             Err(e) => {
+                failed = true;
                 eprintln!(
                     "\x1b[33mWarning: could not list pods in {}: {}\x1b[0m",
                     ns, e
@@ -833,7 +997,7 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
     }
 
     println!("\n\x1b[90m{} pods total\x1b[0m", total);
-    Ok(0)
+    Ok(if failed { 1 } else { 0 })
 }
 
 /// View pod logs
@@ -845,7 +1009,8 @@ pub async fn run_cli_logs(
     tail: i64,
     follow: bool,
 ) -> Result<i32> {
-    let k8s_client = match create_k8s_client(config_path).await {
+    let (_, cluster_config) = load_cluster_config(config_path)?;
+    let k8s_client = match create_k8s_client(&cluster_config).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("\x1b[31mFailed to connect to cluster: {}\x1b[0m", e);
@@ -855,7 +1020,7 @@ pub async fn run_cli_logs(
 
     if follow {
         // For follow mode, use kubectl directly since it handles streaming well
-        let mut cmd = std::process::Command::new("kubectl");
+        let mut cmd = kubectl(&cluster_config)?;
         cmd.args(["logs", "-f", pod, "-n", namespace]);
         if let Some(c) = container {
             cmd.args(["-c", c]);
@@ -890,7 +1055,8 @@ pub async fn run_cli_describe(
     pod: &str,
     namespace: &str,
 ) -> Result<i32> {
-    let k8s_client = match create_k8s_client(config_path).await {
+    let (_, cluster_config) = load_cluster_config(config_path)?;
+    let k8s_client = match create_k8s_client(&cluster_config).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("\x1b[31mFailed to connect to cluster: {}\x1b[0m", e);
@@ -916,7 +1082,8 @@ pub async fn run_cli_delete_pod(
     pod: &str,
     namespace: &str,
 ) -> Result<i32> {
-    let k8s_client = match create_k8s_client(config_path).await {
+    let (_, cluster_config) = load_cluster_config(config_path)?;
+    let k8s_client = match create_k8s_client(&cluster_config).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("\x1b[31mFailed to connect to cluster: {}\x1b[0m", e);
@@ -947,7 +1114,8 @@ pub async fn run_cli_restart_pod(
     pod: &str,
     namespace: &str,
 ) -> Result<i32> {
-    let k8s_client = match create_k8s_client(config_path).await {
+    let (_, cluster_config) = load_cluster_config(config_path)?;
+    let k8s_client = match create_k8s_client(&cluster_config).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("\x1b[31mFailed to connect to cluster: {}\x1b[0m", e);
@@ -984,7 +1152,8 @@ pub async fn run_cli_exec(
     cmd: &str,
 ) -> Result<i32> {
     // Verify the pod exists first via k8s client
-    let k8s_client = match create_k8s_client(config_path).await {
+    let (_, cluster_config) = load_cluster_config(config_path)?;
+    let k8s_client = match create_k8s_client(&cluster_config).await {
         Ok(c) => c,
         Err(e) => {
             eprintln!("\x1b[31mFailed to connect to cluster: {}\x1b[0m", e);
@@ -1008,7 +1177,7 @@ pub async fn run_cli_exec(
     }
 
     // Use kubectl exec for interactive TTY support
-    let mut kubectl = std::process::Command::new("kubectl");
+    let mut kubectl = kubectl(&cluster_config)?;
     kubectl.args(["exec", "-it", pod, "-n", namespace]);
     if let Some(c) = container {
         kubectl.args(["-c", c]);
@@ -1044,7 +1213,7 @@ pub async fn run_cli_capture(
     use crate::app::AppMessage;
     use crate::capture;
 
-    let (config, cluster_config) = load_cluster_config(config_path);
+    let (config, cluster_config) = load_cluster_config(config_path)?;
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
 
     // Resolve target.
@@ -1091,6 +1260,7 @@ pub async fn run_cli_capture(
 
     let spec = capture::CaptureSpec {
         target,
+        k3s_container: cluster_config.container_name.clone(),
         cgroup_root: cluster_config.cgroup_root(),
         output_path: output_path.clone(),
         image: image
@@ -1115,6 +1285,12 @@ pub async fn run_cli_capture(
     let (msg_tx, mut msg_rx) = mpsc::channel::<AppMessage>(100);
     let cancel = tokio_util::sync::CancellationToken::new();
 
+    // Before anything starts: a signal that ends the process at once would
+    // leave the capture container running.
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt()).context("Failed to listen for SIGINT")?;
+    let mut terminate = signal(SignalKind::terminate()).context("Failed to listen for SIGTERM")?;
+
     if let Err(e) = capture::start_capture(spec, docker, msg_tx, cancel.clone()).await {
         eprintln!("\x1b[31mFailed to start capture: {}\x1b[0m", e);
         return Ok(1);
@@ -1127,7 +1303,10 @@ pub async fn run_cli_capture(
 
     let cancel_for_signal = cancel.clone();
     let signal_task = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
         cancel_for_signal.cancel();
     });
 
@@ -1211,4 +1390,100 @@ fn print_output_line(line: &OutputLine) {
         "\x1b[90m{}\x1b[0m {}{}{}",
         timestamp, color_code, line.content, reset
     );
+}
+
+#[cfg(test)]
+mod kubectl_tests {
+    use super::*;
+
+    fn args(config: &ClusterConfig) -> Vec<String> {
+        kubectl(config)
+            .unwrap()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn kubectl_addresses_the_configured_cluster() {
+        let default = ClusterConfig::kubeconfig_path();
+        let config = ClusterConfig {
+            context: Some("two".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            args(&config),
+            [
+                "--kubeconfig",
+                &default.to_string_lossy(),
+                "--context",
+                "two"
+            ]
+        );
+
+        let config = config.with_k8s_config(
+            Some("/etc/other.yaml".to_string()),
+            Some("pinned".to_string()),
+        );
+        assert_eq!(
+            args(&config),
+            ["--kubeconfig", "/etc/other.yaml", "--context", "pinned"]
+        );
+
+        // Empty settings are no settings
+        let config = config.with_k8s_config(Some(String::new()), Some(String::new()));
+        assert_eq!(args(&config), ["--kubeconfig", &default.to_string_lossy()]);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod limit_tests {
+    use super::*;
+    use crate::config::{HookCommand, HookEvent, HooksConfig};
+    use crate::hooks::HookExecutor;
+    use std::time::Instant;
+
+    /// What a start does with an on_cluster_available hook, under a limit
+    async fn run_hook(command: &str, limit: Duration) -> (Result<()>, Duration) {
+        // No terminal attached by another test while this one runs
+        let _guard = crate::tty::test_guard().await;
+        let hooks = HooksConfig {
+            on_cluster_available: vec![HookCommand {
+                name: "slow".to_string(),
+                command: command.to_string(),
+                workdir: None,
+                env: Default::default(),
+                continue_on_error: false,
+                timeout: 60,
+            }],
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel::<OutputLine>(32);
+        let printer = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let start = Instant::now();
+        let action = async move {
+            let kubeconfig = Some("/state/k3dev.yaml".into());
+            HookExecutor::new(hooks, kubeconfig, "k3dev".to_string())
+                .execute_hooks(HookEvent::OnClusterAvailable, tx)
+                .await
+        };
+        let result = run_with_limit(limit, action, printer).await;
+        (result, start.elapsed())
+    }
+
+    #[tokio::test]
+    async fn an_action_ends_at_its_limit() {
+        // The shell's child survives it and keeps the hook's output open
+        let (result, took) = run_hook("sleep 6; true", Duration::from_millis(300)).await;
+        assert!(result.unwrap_err().to_string().contains("limit"));
+        assert!(took < Duration::from_secs(4), "took {:?}", took);
+    }
+
+    #[tokio::test]
+    async fn an_action_within_its_limit_keeps_its_result() {
+        let limit = Duration::from_secs(30);
+        assert!(run_hook("true", limit).await.0.is_ok());
+        let e = run_hook("exit 3", limit).await.0.unwrap_err();
+        assert!(e.to_string().contains("code 3"));
+    }
 }

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex, Semaphore};
 
 use crate::app::AppMessage;
+use crate::cluster::platform::docker_config_dir;
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -511,12 +512,12 @@ fn digest_prefix(digest: &str) -> String {
     hash.chars().take(12).collect()
 }
 
-/// Read Docker credentials for a registry from ~/.docker/config.json
+/// Read Docker credentials for a registry from the docker CLI's config.json
 /// Returns base64-encoded "user:password" string if found.
 /// Checks inline `auths` first, then falls back to credential helpers
 /// (`credHelpers` per-registry or `credsStore` global).
 fn read_docker_credentials(registry: &str) -> Option<String> {
-    let config_path = dirs::home_dir()?.join(".docker").join("config.json");
+    let config_path = docker_config_dir()?.join("config.json");
     let content = std::fs::read_to_string(&config_path).ok()?;
     let config: serde_json::Value = serde_json::from_str(&content).ok()?;
 
@@ -1068,6 +1069,29 @@ fn aggregate_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_come_from_where_docker_config_points() {
+        let dir = std::env::temp_dir().join(format!("k3dev-docker-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"auths":{"registry.test":{"auth":"dTpw"}}}"#,
+        )
+        .unwrap();
+        let in_child = crate::cluster::test_env::with_vars(
+            "cluster::docker::pull_progress::tests::credentials_come_from_where_docker_config_points",
+            &[("DOCKER_CONFIG", &dir.to_string_lossy())],
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        if in_child {
+            // The directory made above by the first run
+            assert_eq!(
+                read_docker_credentials("registry.test").as_deref(),
+                Some("dTpw")
+            );
+        }
+    }
 
     #[test]
     fn test_parse_simple_image() {

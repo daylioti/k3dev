@@ -10,14 +10,16 @@
 //! `RefreshScheduler`) and reports how the total breaks down
 //! (status check → pod fetch).
 //!
-//! Trigger: `k3dev bench` (add `--json` for machine-readable output), or the
-//! `tests/perf.rs` integration test, or `test/perf.sh`.
+//! Trigger: `k3dev bench` (add `--json` for machine-readable output). The `perf`
+//! suite of the local end-to-end tests runs it too, against its own budgets.
 
 use std::sync::Arc;
 use std::time::Instant;
 
+use anyhow::Result;
 use serde::Serialize;
 
+use crate::app::BenchPodsTiming;
 use crate::cluster::{ClusterConfig, ClusterManager, ClusterStatus, DockerManager};
 use crate::config::{Config, ConfigLoader, ConfigValidator};
 use crate::k8s::K8sClient;
@@ -86,27 +88,77 @@ fn skipped(name: &'static str, budget_ms: u64, reason: impl Into<String>) -> Pha
     }
 }
 
+/// The end-to-end phase. Without pods there is no time to report, so whatever
+/// kept them from arriving fails the phase however quickly it did.
+fn time_to_pods_phase(budget_ms: u64, timing: anyhow::Result<BenchPodsTiming>) -> PhaseResult {
+    let (millis, measured, detail) = match timing {
+        Ok(t) if t.complete => (
+            t.total_ms,
+            true,
+            format!(
+                "status={:.0}ms + pod_fetch={:.0}ms → {} running / {} pending",
+                t.status_ms, t.pods_ms, t.running, t.pending
+            ),
+        ),
+        Ok(t) => (
+            0.0,
+            false,
+            format!("the pods never arrived (gave up after {:.0}ms)", t.total_ms),
+        ),
+        Err(e) => (0.0, false, format!("App::new() failed: {:#}", e)),
+    };
+    PhaseResult {
+        name: "time_to_pods_e2e",
+        millis,
+        budget_ms,
+        status: classify(millis, budget_ms, measured),
+        detail,
+    }
+}
+
+/// The status phase. A cluster that is down is an answer; a Docker that cannot
+/// be asked is not, and it says so quickly.
+fn status_check_phase(
+    millis: f64,
+    budget_ms: u64,
+    status: &anyhow::Result<ClusterStatus>,
+) -> PhaseResult {
+    let (measured, detail) = match status {
+        Ok(ClusterStatus::RuntimeNotRunning) => (false, "Docker does not answer".to_string()),
+        Ok(status) => (true, format!("cluster status: {:?}", status)),
+        Err(e) => (false, format!("the status check failed: {:#}", e)),
+    };
+    PhaseResult {
+        name: "status_check",
+        millis,
+        budget_ms,
+        status: classify(millis, budget_ms, measured),
+        detail,
+    }
+}
+
 /// Build the shared `ClusterConfig` exactly like the CLI / TUI entry points do.
-fn build_cluster_config(config: &Config) -> Arc<ClusterConfig> {
+fn build_cluster_config(config: &Config) -> Result<Arc<ClusterConfig>> {
     let kubeconfig =
         (!config.cluster.kubeconfig.is_empty()).then(|| config.cluster.kubeconfig.clone());
     let context = (!config.cluster.context.is_empty()).then(|| config.cluster.context.clone());
-    Arc::new(
-        ClusterConfig::from(config.infrastructure.clone())
+    Ok(Arc::new(
+        ClusterConfig::try_from(config.infrastructure.clone())?
             .with_hooks(config.hooks.clone())
             .with_k8s_config(kubeconfig, context),
-    )
+    ))
 }
 
 /// Run the full benchmark. Never panics; phases that can't run in the current
-/// environment are reported as `Skip` rather than `Fail`.
-pub async fn run_bench(config_path: Option<&str>) -> BenchReport {
+/// environment are reported as `Skip` rather than `Fail`. A config that cannot
+/// be loaded is an error: there is no telling which cluster to measure.
+pub async fn run_bench(config_path: Option<&str>) -> Result<BenchReport> {
     let mut phases: Vec<PhaseResult> = Vec::new();
 
     // ---- Phase: config_load ------------------------------------------------
     let b_config = budget_ms("config_load", 100);
     let t = Instant::now();
-    let config = ConfigLoader::new(config_path).load().unwrap_or_default();
+    let config = ConfigLoader::new(config_path).load()?;
     let validation = ConfigValidator::new(&config).validate();
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     phases.push(PhaseResult {
@@ -121,7 +173,7 @@ pub async fn run_bench(config_path: Option<&str>) -> BenchReport {
     // Real, full App construction — identical to launching the TUI.
     let b_app = budget_ms("app_init", 400);
     let t = Instant::now();
-    let app_ok = crate::app::App::new(config_path).await.is_ok();
+    let app_ok = crate::app::App::for_bench(config_path).await.is_ok();
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     phases.push(PhaseResult {
         name: "app_init",
@@ -135,24 +187,19 @@ pub async fn run_bench(config_path: Option<&str>) -> BenchReport {
         },
     });
 
-    let cluster_config = build_cluster_config(&config);
+    let cluster_config = build_cluster_config(&config)?;
 
     // ---- Phase: status_check ----------------------------------------------
     // What `spawn_status_check` does and what gates the first useful render.
     let b_status = budget_ms("status_check", 2000);
     let t = Instant::now();
     let status = match ClusterManager::new(Arc::clone(&cluster_config)).await {
-        Ok(m) => m.get_status().await,
-        Err(_) => ClusterStatus::Unknown,
+        Ok(m) => Ok(m.get_status().await),
+        Err(e) => Err(e),
     };
     let ms = t.elapsed().as_secs_f64() * 1000.0;
-    phases.push(PhaseResult {
-        name: "status_check",
-        millis: ms,
-        budget_ms: b_status,
-        status: classify(ms, b_status, true),
-        detail: format!("cluster status: {:?}", status),
-    });
+    phases.push(status_check_phase(ms, b_status, &status));
+    let status = status.unwrap_or(ClusterStatus::Unknown);
 
     let cluster_running = matches!(status, ClusterStatus::Running);
 
@@ -170,11 +217,11 @@ pub async fn run_bench(config_path: Option<&str>) -> BenchReport {
         phases.push(skipped("docker_pod_stats", b_docker, reason.clone()));
         phases.push(skipped("time_to_pods_e2e", b_e2e, reason));
         let passed = !phases.iter().any(|p| p.status == PhaseStatus::Fail);
-        return BenchReport {
+        return Ok(BenchReport {
             cluster_running,
             phases,
             passed,
-        };
+        });
     }
 
     // ---- Phase: k8s_client_init -------------------------------------------
@@ -263,33 +310,18 @@ pub async fn run_bench(config_path: Option<&str>) -> BenchReport {
     // path rather than a hand-coded model. Pods are now fetched eagerly when
     // the cluster status flips to Running, so the old ~2s StatsRefresh gate
     // no longer applies.
-    let (e2e_ms, detail) = match crate::app::App::new(config_path).await {
-        Ok(mut app) => {
-            let t = app.bench_time_to_pods().await;
-            (
-                t.total_ms,
-                format!(
-                    "status={:.0}ms + pod_fetch={:.0}ms → {} running / {} pending",
-                    t.status_ms, t.pods_ms, t.running, t.pending
-                ),
-            )
-        }
-        Err(e) => (0.0, format!("App::new() failed: {}", e)),
+    let timing = match crate::app::App::for_bench(config_path).await {
+        Ok(mut app) => Ok(app.bench_time_to_pods().await),
+        Err(e) => Err(e),
     };
-    phases.push(PhaseResult {
-        name: "time_to_pods_e2e",
-        millis: e2e_ms,
-        budget_ms: b_e2e,
-        status: classify(e2e_ms, b_e2e, true),
-        detail,
-    });
+    phases.push(time_to_pods_phase(b_e2e, timing));
 
     let passed = !phases.iter().any(|p| p.status == PhaseStatus::Fail);
-    BenchReport {
+    Ok(BenchReport {
         cluster_running,
         phases,
         passed,
-    }
+    })
 }
 
 impl BenchReport {
@@ -339,7 +371,7 @@ impl BenchReport {
         if let Some(e2e) = self
             .phases
             .iter()
-            .find(|p| p.name == "time_to_pods_e2e" && p.status != PhaseStatus::Skip)
+            .find(|p| p.name == "time_to_pods_e2e" && p.millis > 0.0)
         {
             println!(
                 "\x1b[1m  Time until pods are visible after opening k3dev: {:.0}ms\x1b[0m",
@@ -371,5 +403,53 @@ impl BenchReport {
                 failed.join(", ")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn timing(total_ms: f64, complete: bool) -> BenchPodsTiming {
+        BenchPodsTiming {
+            total_ms,
+            status_ms: 10.0,
+            pods_ms: total_ms - 10.0,
+            running: 3,
+            pending: 0,
+            complete,
+        }
+    }
+
+    #[test]
+    fn time_to_pods_fails_when_it_was_not_measured() {
+        let phase = time_to_pods_phase(2500, Err(anyhow::anyhow!("no config")));
+        assert_eq!(phase.status, PhaseStatus::Fail);
+        assert!(phase.detail.contains("no config"));
+
+        // Quick, but only because no pods were fetched
+        let phase = time_to_pods_phase(2500, Ok(timing(20.0, false)));
+        assert_eq!(phase.status, PhaseStatus::Fail);
+    }
+
+    #[test]
+    fn status_check_fails_when_docker_could_not_be_asked() {
+        let judge = |status| status_check_phase(5.0, 2000, &status).status;
+        let failed = Err(anyhow::anyhow!("no platform"));
+        assert_eq!(judge(failed), PhaseStatus::Fail);
+        assert_eq!(
+            judge(Ok(ClusterStatus::RuntimeNotRunning)),
+            PhaseStatus::Fail
+        );
+        assert_eq!(judge(Ok(ClusterStatus::NotCreated)), PhaseStatus::Pass);
+        assert_eq!(judge(Ok(ClusterStatus::Running)), PhaseStatus::Pass);
+    }
+
+    #[test]
+    fn time_to_pods_is_judged_by_its_budget() {
+        let phase = time_to_pods_phase(2500, Ok(timing(200.0, true)));
+        assert_eq!((phase.status, phase.millis), (PhaseStatus::Pass, 200.0));
+        let phase = time_to_pods_phase(2500, Ok(timing(2600.0, true)));
+        assert_eq!(phase.status, PhaseStatus::Fail);
     }
 }

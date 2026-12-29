@@ -4,52 +4,66 @@
 //! pod/service CIDRs. The index must be persisted (not hashed from the name)
 //! so two clusters can never silently collide on the same subnet.
 
+use anyhow::{Context, Result};
+use serde::{de::DeserializeOwned, Serialize};
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use super::ClusterConfig;
 
 /// Highest index that still yields a valid `10.{42+2i}.0.0/16` pair
 pub const MAX_INDEX: u16 = 100;
 
 fn registry_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".k3dev")
-        .join("clusters.json")
+    ClusterConfig::state_dir().join("clusters.json")
 }
 
-fn load() -> BTreeMap<String, u16> {
-    std::fs::read_to_string(registry_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+/// The registry, or an error that says how to get it back. The indices of
+/// existing clusters are in their containers' arguments, so it can be rewritten.
+fn load(path: &Path) -> Result<BTreeMap<String, u16>> {
+    read_state(path).with_context(|| {
+        format!(
+            "The cluster registry {} cannot be used, and k3dev left it as it is: with a new one, \
+             existing clusters would get other networks and ports. Restore the file, or write it \
+             again as {{\"<cluster>\": <index>, ...}}. An existing cluster's index is (N - 42) / 2, \
+             with N from the --cluster-cidr=10.N.0.0/16 that `docker inspect <cluster>-server` \
+             shows. Delete the file only if there are no clusters",
+            path.display()
+        )
+    })
 }
 
-/// Write the registry atomically (temp file + rename).
-///
-/// A half-written file parses as empty, which would re-index every cluster onto
-/// a different subnet on the next start.
-fn save(map: &BTreeMap<String, u16>) {
-    let path = registry_path();
+/// Read a JSON state file. Only a missing one counts as empty: a write replaces
+/// the whole file, so taking one that cannot be used for an empty one would
+/// lose everything it records.
+pub(super) fn read_state<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(serde_json::from_str(&content)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Write a JSON state file atomically (temp file + rename), so that neither a
+/// crash nor a full disk leaves half of it. Synced before the rename: a
+/// filesystem may otherwise persist the new name before the content.
+pub(super) fn write_state<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let json = match serde_json::to_string_pretty(map) {
-        Ok(json) => json,
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to serialize cluster registry");
-            return;
-        }
-    };
-
+    let json = serde_json::to_string_pretty(value)?;
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, json) {
-        tracing::warn!(error = %e, path = %tmp.display(), "Failed to persist cluster registry");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        tracing::warn!(error = %e, path = %path.display(), "Failed to persist cluster registry");
-        let _ = std::fs::remove_file(&tmp);
-    }
+    std::fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(json.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+        .with_context(|| format!("Failed to write {}", path.display()))
 }
 
 /// Hold an exclusive lock on a JSON state file under `~/.k3dev` for one
@@ -91,22 +105,34 @@ fn lowest_free(used: &[u16]) -> u16 {
         .unwrap_or(MAX_INDEX)
 }
 
+/// The index `map` records for `cluster_name`, else the one it would be given
+fn index_in(map: &BTreeMap<String, u16>, cluster_name: &str) -> u16 {
+    map.get(cluster_name).copied().unwrap_or_else(|| {
+        let used: Vec<u16> = map.values().copied().collect();
+        lowest_free(&used)
+    })
+}
+
+/// The index of `cluster_name`, without recording it for a cluster that has
+/// none yet: for callers that do not bring a cluster up.
+pub fn lookup_index(cluster_name: &str) -> Result<u16> {
+    Ok(index_in(&load(&registry_path())?, cluster_name))
+}
+
 /// Resolve the index for `cluster_name`, allocating the lowest free one on
 /// first use. Called once at config construction, so blocking I/O is fine.
-pub fn resolve_index(cluster_name: &str) -> u16 {
-    let _lock = lock_file(&registry_path());
-    let mut map = load();
+pub fn resolve_index(cluster_name: &str) -> Result<u16> {
+    resolve_index_in(&registry_path(), cluster_name)
+}
 
-    if let Some(idx) = map.get(cluster_name) {
-        return *idx;
+fn resolve_index_in(path: &Path, cluster_name: &str) -> Result<u16> {
+    let _lock = lock_file(path);
+    let mut map = load(path)?;
+    let index = index_in(&map, cluster_name);
+    if map.insert(cluster_name.to_string(), index).is_none() {
+        write_state(path, &map)?;
     }
-
-    let used: Vec<u16> = map.values().copied().collect();
-    let index = lowest_free(&used);
-
-    map.insert(cluster_name.to_string(), index);
-    save(&map);
-    index
+    Ok(index)
 }
 
 /// Record a hand-pinned `cluster_index` so that auto-allocation for other
@@ -116,7 +142,7 @@ pub fn resolve_index(cluster_name: &str) -> u16 {
 ///
 /// Out-of-range values are clamped: `42 + 2 * index` has to stay a valid octet,
 /// and in a debug build it would otherwise overflow.
-pub fn reserve_index(cluster_name: &str, index: u16) -> u16 {
+pub fn reserve_index(cluster_name: &str, index: u16) -> Result<u16> {
     let index = if index > MAX_INDEX {
         tracing::warn!(
             cluster = %cluster_name,
@@ -129,27 +155,36 @@ pub fn reserve_index(cluster_name: &str, index: u16) -> u16 {
         index
     };
 
-    let _lock = lock_file(&registry_path());
-    let mut map = load();
+    let path = registry_path();
+    let _lock = lock_file(&path);
+    let mut map = load(&path)?;
     if map.get(cluster_name) != Some(&index) {
         map.insert(cluster_name.to_string(), index);
-        save(&map);
+        write_state(&path, &map)?;
     }
-    index
+    Ok(index)
 }
 
 /// Every known cluster name → index reservation.
-pub fn all() -> BTreeMap<String, u16> {
-    load()
+pub fn all() -> Result<BTreeMap<String, u16>> {
+    load(&registry_path())
 }
 
-/// Drop a cluster's index reservation (called on `delete`).
+/// Drop a cluster's index reservation (called on `delete`). The cluster is gone
+/// by then, so a registry that cannot be updated is only logged.
 pub fn release_index(cluster_name: &str) {
-    let _lock = lock_file(&registry_path());
-    let mut map = load();
-    if map.remove(cluster_name).is_some() {
-        save(&map);
+    if let Err(e) = release_index_in(&registry_path(), cluster_name) {
+        tracing::warn!("Failed to release the index of {}: {:#}", cluster_name, e);
     }
+}
+
+fn release_index_in(path: &Path, cluster_name: &str) -> Result<()> {
+    let _lock = lock_file(path);
+    let mut map = load(path)?;
+    if map.remove(cluster_name).is_some() {
+        write_state(path, &map)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -167,5 +202,78 @@ mod tests {
         // Exhausted: never returns an index that would overflow the octet
         let all: Vec<u16> = (0..=MAX_INDEX).collect();
         assert_eq!(lowest_free(&all), MAX_INDEX);
+    }
+
+    /// A registry file of its own for one test
+    fn temp_registry(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("k3dev-registry-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("clusters.json")
+    }
+
+    #[test]
+    fn a_damaged_registry_is_refused_and_left_as_it_is() {
+        let path = temp_registry("damaged");
+        let damaged: [&[u8]; 6] = [
+            b"",
+            b"not json",
+            b"{\"alpha\": 0, \"be",
+            b"{\"alpha\": \"zero\"}",
+            b"[]",
+            b"{\"alpha\": 0}\xff",
+        ];
+        for content in damaged {
+            std::fs::write(&path, content).unwrap();
+
+            let error = format!("{:#}", resolve_index_in(&path, "gamma").unwrap_err());
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(release_index_in(&path, "alpha").is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), content);
+        }
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A directory in its place fails to read for any user; root, whom tests
+    /// may run as, reads a file whatever its mode.
+    #[test]
+    fn an_unreadable_registry_is_refused() {
+        let path = temp_registry("unreadable");
+        std::fs::create_dir(&path).unwrap();
+        assert!(resolve_index_in(&path, "gamma").is_err());
+        assert!(path.is_dir());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_missing_registry_is_an_empty_one() {
+        let path = temp_registry("missing");
+        assert_eq!(resolve_index_in(&path, "alpha").unwrap(), 0);
+        assert_eq!(resolve_index_in(&path, "beta").unwrap(), 1);
+        release_index_in(&path, "alpha").unwrap();
+        assert_eq!(load(&path).unwrap(), BTreeMap::from([("beta".into(), 1)]));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_old_file_and_leaves_no_other() {
+        let path = temp_registry("write");
+        // A directory cannot be replaced by a rename of a file
+        std::fs::create_dir_all(path.join("kept")).unwrap();
+        assert!(write_state(&path, &BTreeMap::from([("alpha", 0)])).is_err());
+        assert!(path.join("kept").exists());
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_recorded_index_wins_over_the_lowest_free_one() {
+        let map = BTreeMap::from([("a".to_string(), 0), ("b".to_string(), 4)]);
+        assert_eq!(index_in(&map, "b"), 4);
+        assert_eq!(index_in(&map, "new"), 1);
     }
 }

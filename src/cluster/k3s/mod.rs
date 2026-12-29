@@ -40,6 +40,7 @@ use tokio::sync::mpsc;
 
 use super::config::ClusterConfig;
 use super::docker::{name_port_settings, ContainerRunConfig, DockerManager};
+use super::docker_relay::{self, RAW_DOCKER_SOCK};
 use super::kube_ops::KubeOps;
 use super::platform::{docker_host_tcp_url, PlatformInfo};
 use crate::config::HookEvent;
@@ -57,6 +58,14 @@ pub struct K3sManager {
 impl K3sManager {
     /// Rancher data directory inside container
     pub(crate) const RANCHER_DATA_PATH: &'static str = "/var/lib/rancher/k3s";
+
+    /// Where the local PV volume is mounted inside the container. Nothing uses
+    /// this path: k3s and the pods reach the volume's directory through Docker's
+    /// data root. The mount only makes the container reference the volume, so
+    /// `docker volume prune` keeps it. It has to be outside the data root: that
+    /// is mounted rshared, so a mount below it also appears on the host and
+    /// outlives the container.
+    pub(crate) const LOCAL_PV_REFERENCE_PATH: &'static str = "/var/lib/k3dev/local-pv";
 
     /// CLI contract version of the embedded k3dev-agent. Bump in lockstep with
     /// `agent/src/main.rs::VERSION` so a stale agent baked into a prebuilt image
@@ -81,12 +90,12 @@ impl K3sManager {
 
     /// The real Docker socket the proxy forwards to.
     ///
-    /// On macOS the mounted Docker Desktop socket is a proxy that filters
-    /// container visibility and breaks cri-dockerd; the container runs with
-    /// `--pid=host`, so the VM's raw socket is reachable through /proc.
-    pub(crate) fn upstream_docker_sock() -> &'static str {
-        if cfg!(target_os = "macos") {
-            "/proc/1/root/run/docker.sock"
+    /// With the daemon in a VM, the mounted socket can be Docker Desktop's proxy
+    /// that filters container visibility and breaks cri-dockerd; the container
+    /// runs with `--pid=host`, so the VM's raw socket is reachable through /proc.
+    pub(crate) fn upstream_docker_sock(daemon_in_vm: bool) -> &'static str {
+        if daemon_in_vm {
+            RAW_DOCKER_SOCK
         } else {
             Self::HOST_DOCKER_SOCK
         }
@@ -112,7 +121,7 @@ impl K3sManager {
     ///
     /// `--node` puts `hostNetwork` pods into this container's network
     /// namespace, which is the node's.
-    pub(crate) fn criproxy_prologue(config: &ClusterConfig) -> String {
+    pub(crate) fn criproxy_prologue(config: &ClusterConfig, daemon_in_vm: bool) -> String {
         format!(
             "i=0; until v=$(/usr/local/bin/k3dev-criproxy --version 2>/dev/null) && \
                [ \"${{v#k3dev-criproxy }}\" -ge {version} ] 2>/dev/null || \
@@ -125,7 +134,7 @@ impl K3sManager {
              while [ ! -S {listen} ]; do sleep 0.1; done; ",
             version = Self::CRIPROXY_VERSION,
             listen = Self::PROXY_DOCKER_SOCK,
-            upstream = Self::upstream_docker_sock(),
+            upstream = Self::upstream_docker_sock(daemon_in_vm),
             cluster = config.cluster_name,
             node = config.container_name,
         )
@@ -133,10 +142,14 @@ impl K3sManager {
 
     /// Shell run before k3s starts: the pod network, the CRI proxy, and what is
     /// left to create in a cluster seeded from the base snapshot.
-    pub(crate) fn server_prologue(config: &ClusterConfig, use_proxy: bool) -> String {
+    pub(crate) fn server_prologue(
+        config: &ClusterConfig,
+        use_proxy: bool,
+        daemon_in_vm: bool,
+    ) -> String {
         let mut script = crate::cluster::network::prologue(config);
         if use_proxy {
-            script.push_str(&Self::criproxy_prologue(config));
+            script.push_str(&Self::criproxy_prologue(config, daemon_in_vm));
         }
         script.push_str(&Self::base_objects_script());
         script
@@ -245,6 +258,18 @@ impl K3sManager {
         })
     }
 
+    /// Fail when the Docker daemon does not answer. Most lookups read "no answer"
+    /// as "no such container", so an action that skips this would find nothing
+    /// to do and report success.
+    pub async fn ensure_docker(&self) -> Result<()> {
+        if self.docker.is_accessible().await {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "Docker is not accessible. Please start Docker first."
+        ))
+    }
+
     /// Get cluster status
     pub async fn get_status(&self) -> ClusterStatus {
         if !self.docker.is_accessible().await {
@@ -261,6 +286,35 @@ impl K3sManager {
         }
     }
 
+    /// Say what a start that failed halfway left in Docker, if anything
+    pub async fn report_leftovers(&self, output_tx: &mpsc::Sender<OutputLine>) {
+        let mut left = Vec::new();
+        let container = &self.config.container_name;
+        if self.docker.container_exists(container).await {
+            left.push(format!("container {}", container));
+        }
+        for volume in [
+            self.config.rancher_volume_name(),
+            self.config.local_pv_volume_name(),
+        ] {
+            if self.docker.volume_exists(&volume).await {
+                left.push(format!("volume {}", volume));
+            }
+        }
+        let network = &self.config.network_name;
+        if self.docker.network_exists(network).await {
+            left.push(format!("network {}", network));
+        }
+        if !left.is_empty() {
+            let _ = output_tx
+                .send(OutputLine::warning(format!(
+                    "Left in Docker: {}. The next start uses them; `k3dev destroy` removes them, data included.",
+                    left.join(", ")
+                )))
+                .await;
+        }
+    }
+
     /// Start the k3s cluster (create if not exists)
     pub async fn start(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<StartOutcome> {
         tracing::info!(
@@ -273,15 +327,8 @@ impl K3sManager {
             .send(OutputLine::info("Starting k3s cluster..."))
             .await;
 
-        // Check Docker accessibility
-        if !self.docker.is_accessible().await {
-            return Err(anyhow!(
-                "Docker is not accessible. Please start Docker first."
-            ));
-        }
-
-        // Check Docker cgroup driver compatibility
-        self.docker.check_cgroup_driver().await?;
+        // Before anything is created
+        self.docker.check_engine().await?;
 
         // Check if container already running
         if self
@@ -301,8 +348,13 @@ impl K3sManager {
                     ))
                     .await;
             }
+            self.release_pv_duplicates().await;
             self.update_running_limits(&output_tx).await?;
             self.report_limits(&output_tx).await;
+            // Hooks do not run without it
+            if self.config.pinned_kubeconfig().is_none() {
+                self.setup_kubeconfig().await?;
+            }
             return Ok(StartOutcome::AlreadyRunning);
         }
 
@@ -314,7 +366,8 @@ impl K3sManager {
             .into_iter()
             .filter(|c| *c != self.config.cluster_name)
             .count();
-        if let Some(warning) = PlatformInfo::inotify_shortfall(others + 1) {
+        let daemon_in_vm = self.docker.runs_in_vm().await?;
+        if let Some(warning) = PlatformInfo::inotify_shortfall(others + 1, daemon_in_vm) {
             let _ = output_tx.send(OutputLine::warning(warning)).await;
         }
 
@@ -375,6 +428,7 @@ impl K3sManager {
             if let Err(e) = setup::upload_net(&self.docker, &self.config.container_name).await {
                 tracing::warn!(error = %e, "Failed to update k3dev-net before start");
             }
+            self.disarm_unconditional_restore().await?;
             // kubelet reads its config once, when it starts
             self.check_limits(self.write_kubelet_limits().await)?;
             // A previous start that failed on a port conflict leaves the
@@ -385,6 +439,7 @@ impl K3sManager {
             self.docker
                 .start_container(&self.config.container_name)
                 .await?;
+            self.release_pv_duplicates().await;
             self.check_limits(self.write_cgroup_limits().await)?;
             self.report_limits(&output_tx).await;
 
@@ -432,6 +487,30 @@ impl K3sManager {
             return Ok(StartOutcome::StartedExisting);
         }
 
+        // Docker binds the host ports last, when the volumes, the network and
+        // the image are already there
+        if !PlatformInfo::is_docker_remote() {
+            self.docker
+                .ensure_ports_free(
+                    &self.config.container_name,
+                    &self.config.port_mappings(false),
+                )
+                .await
+                .map_err(|e| name_port_settings(e, |port| self.config.port_settings(port)))?;
+        }
+
+        // Without a server container, any pod containers of this cluster are
+        // orphans. A snapshot brings their pods back under the same UIDs, so
+        // kubelet would adopt them, wired into a namespace that is gone.
+        //
+        // Where they are only seen through a relay, that needs an image which
+        // is already here: without one no cluster has run on this daemon, so
+        // there is nothing to look for, and nothing worth a warning.
+        let through_relay = docker_relay::needed_by(&self.docker).await.unwrap_or(false);
+        if !through_relay || self.local_image().await.is_some() {
+            self.sweep_pod_containers(&output_tx).await;
+        }
+
         // Create new cluster - check snapshot first
         if self.config.speedup.use_snapshot {
             let docker_root = self.docker.get_docker_root_dir().await;
@@ -472,7 +551,7 @@ impl K3sManager {
                         .await
                     {
                         let _ = output_tx
-                            .send(OutputLine::error(format!("Hook execution failed: {}", e)))
+                            .send(OutputLine::warning(format!("Hook execution failed: {}", e)))
                             .await;
                     }
                 }
@@ -549,9 +628,9 @@ impl K3sManager {
 
         // Get docker socket path, docker root, and iptables mode
         let socket_path = self.platform.docker_socket_path().await?;
+        let daemon_in_vm = self.docker.runs_in_vm().await?;
         let docker_root = self.docker.get_docker_root_dir().await;
-        let pv_storage_path = self.config.local_pv_storage_path(&docker_root);
-        let iptables_mode = PlatformInfo::detect_iptables_mode();
+        let iptables_mode = PlatformInfo::detect_iptables_mode(daemon_in_vm);
 
         // Build port mappings. The `k3dev docker` relay is not one of them: it
         // is a single container shared by every cluster (see docker_relay).
@@ -586,7 +665,7 @@ impl K3sManager {
                 "mkdir -p /run/k3s {cgroup_path} && \
                  {seed}{prologue}{server}",
                 cgroup_path = self.config.cgroup_root_path(),
-                prologue = Self::server_prologue(&self.config, use_proxy),
+                prologue = Self::server_prologue(&self.config, use_proxy, daemon_in_vm),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
             ),
         ];
@@ -614,7 +693,7 @@ impl K3sManager {
             // Docker volume for local PV storage - accessible to pod containers via Docker's volume path
             (
                 self.config.local_pv_volume_name(),
-                pv_storage_path.clone(),
+                Self::LOCAL_PV_REFERENCE_PATH.to_string(),
                 "volume".to_string(),
             ),
         ];
@@ -635,7 +714,8 @@ impl K3sManager {
             volumes.insert(
                 0,
                 (
-                    self.platform.docker_socket_mount_source(&socket_path),
+                    self.platform
+                        .docker_socket_mount_source(&socket_path, daemon_in_vm),
                     Self::HOST_DOCKER_SOCK.to_string(),
                     String::new(),
                 ),
@@ -673,6 +753,7 @@ impl K3sManager {
             self.discard_container().await;
             return Err(e);
         }
+        self.release_pv_duplicates().await;
         self.report_limits(output_tx).await;
 
         // The container's entrypoint blocks until these land, so they have to
@@ -789,6 +870,15 @@ impl K3sManager {
             return Ok(());
         }
 
+        // Only a running container can unmount them; otherwise the next start does
+        if self
+            .docker
+            .container_running(&self.config.container_name)
+            .await
+        {
+            self.release_pv_duplicates().await;
+        }
+
         self.docker
             .stop_container(&self.config.container_name)
             .await?;
@@ -799,6 +889,136 @@ impl K3sManager {
             .send(OutputLine::success("K3s cluster stopped"))
             .await;
         Ok(())
+    }
+
+    /// How a duplicate mount of the local PV volume reads in `mountinfo`: the
+    /// volume's directory, mounted over itself.
+    ///
+    /// A volume created with a device or directory of its own is mounted on the
+    /// same path by Docker, but from another source. Nothing but that mount
+    /// leads to its data, so it must not match.
+    fn pv_duplicate_pattern(config: &ClusterConfig, docker_root: &str) -> String {
+        format!(
+            "/volumes/{}/_data {} ",
+            config.local_pv_volume_name(),
+            config.local_pv_storage_path(docker_root)
+        )
+    }
+
+    /// Unmount the duplicates of the local PV volume, here and on the host.
+    ///
+    /// Containers created by older versions mount the volume on its own
+    /// directory below Docker's data root. That is mounted rshared, so the mount
+    /// also appears on the host, and stays there when the container dies. The
+    /// next one lands on every mount already stacked on that directory, which
+    /// doubles them with each start. A container keeps its mounts for life, so
+    /// for those this is needed after every start.
+    ///
+    /// An unmount propagates like a mount, so it reaches the host from inside
+    /// the container. It is safe while the cluster runs: the directory
+    /// underneath is the same one. Best-effort, as they do no harm to this run.
+    async fn release_pv_duplicates(&self) {
+        let docker_root = self.docker.get_docker_root_dir().await;
+        let script =
+            "while grep -qF \"$1\" /proc/self/mountinfo; do umount -l \"$2\" || exit 1; done";
+        if let Err(e) = self
+            .docker
+            .exec_in_container(
+                &self.config.container_name,
+                &[
+                    "sh",
+                    "-c",
+                    script,
+                    "sh",
+                    &Self::pv_duplicate_pattern(&self.config, &docker_root),
+                    &self.config.local_pv_storage_path(&docker_root),
+                ],
+            )
+            .await
+        {
+            tracing::warn!(error = %e, "Failed to unmount duplicates of the local PV volume");
+        }
+    }
+
+    /// The configured k3s image if it is here, or else the one the cluster's
+    /// container was created from. For helper containers, which must not cost a pull.
+    async fn local_image(&self) -> Option<String> {
+        if self.docker.image_exists(&self.config.k3s_image()).await {
+            Some(self.config.k3s_image())
+        } else {
+            self.docker
+                .container_image(&self.config.container_name)
+                .await
+        }
+    }
+
+    /// How long the relay of `open_pod_relay` serves at most. Listing and
+    /// removing a cluster's pod containers takes seconds; this is for the
+    /// stop or destroy that was interrupted and never closed it.
+    const POD_RELAY_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
+
+    fn pod_relay_name(&self) -> String {
+        format!("{}-relay", self.config.container_name)
+    }
+
+    /// A Docker client that sees this cluster's pod containers, when the one we
+    /// have may not: the socket of a daemon in a VM can leave them out of its
+    /// listings, and what is not listed is not removed. `None` when
+    /// `self.docker` sees everything.
+    ///
+    /// Needs `local_image`, so call it while the cluster's container exists, and
+    /// `close_pod_relay` when done.
+    async fn open_pod_relay(&self, output_tx: &mpsc::Sender<OutputLine>) -> Option<DockerManager> {
+        let opened = async {
+            if !docker_relay::needed_by(&self.docker).await? {
+                return Ok(None);
+            }
+            let image = self
+                .local_image()
+                .await
+                .context("No local k3s image to reach it with")?;
+            let name = self.pod_relay_name();
+            // Left over from an interrupted stop or destroy
+            let _ = self.docker.remove_container(&name, true).await;
+            let port =
+                docker_relay::ensure(&self.docker, &name, &image, Some(Self::POD_RELAY_LIFETIME))
+                    .await?;
+            DockerManager::from_relay_port(port).map(Some)
+        }
+        .await;
+
+        match opened {
+            Ok(relay) => relay,
+            Err(e) => {
+                let _ = output_tx
+                    .send(OutputLine::warning(format!(
+                        "Could not reach the Docker daemon's own socket, \
+                         pod containers may be left running: {:#}",
+                        e
+                    )))
+                    .await;
+                let _ = self
+                    .docker
+                    .remove_container(&self.pod_relay_name(), true)
+                    .await;
+                None
+            }
+        }
+    }
+
+    /// Remove the relay of `open_pod_relay`, if it made one. It is a privileged
+    /// container that serves the Docker API, so it must not stay.
+    async fn close_pod_relay(&self, relay: Option<DockerManager>) {
+        if relay.is_none() {
+            return;
+        }
+        if let Err(e) = self
+            .docker
+            .remove_container(&self.pod_relay_name(), true)
+            .await
+        {
+            tracing::warn!(error = %e, "Failed to remove the Docker relay");
+        }
     }
 
     /// Remove this cluster's pod containers.
@@ -814,23 +1034,23 @@ impl K3sManager {
     /// Best-effort: a container that fails to go is logged, not fatal, because
     /// the cluster still has to stop.
     async fn sweep_pod_containers(&self, output_tx: &mpsc::Sender<OutputLine>) {
-        let names = self
-            .docker
+        let relay = self.open_pod_relay(output_tx).await;
+        let docker = relay.as_ref().unwrap_or(&self.docker);
+        let names = docker
             .list_cluster_pod_containers(&self.config.cluster_name)
             .await;
 
-        if names.is_empty() {
-            return;
+        if !names.is_empty() {
+            let _ = output_tx
+                .send(OutputLine::info(format!(
+                    "Removing {} pod containers (recreated on start)...",
+                    names.len()
+                )))
+                .await;
+
+            docker.remove_containers(&names).await;
         }
-
-        let _ = output_tx
-            .send(OutputLine::info(format!(
-                "Removing {} pod containers (recreated on start)...",
-                names.len()
-            )))
-            .await;
-
-        self.docker.remove_containers(&names).await;
+        self.close_pod_relay(relay).await;
     }
 
     /// Delete the k3s cluster and cleanup. With `delete_snapshots` the snapshot
@@ -855,13 +1075,9 @@ impl K3sManager {
         // container still exists. Prefer the configured k3s image; a cluster
         // started from a snapshot runs a snapshot image, which is only usable
         // before the snapshots are (optionally) deleted below.
-        let cleanup_image = if self.docker.image_exists(&self.config.k3s_image()).await {
-            Some(self.config.k3s_image())
-        } else {
-            self.docker
-                .container_image(&self.config.container_name)
-                .await
-        };
+        let cleanup_image = self.local_image().await;
+        let relay = self.open_pod_relay(&output_tx).await;
+        let pod_docker = relay.as_ref().unwrap_or(&self.docker);
 
         // Ask kubelet which pods are ours while it can still answer: its state
         // directory names one directory per pod UID, including pods that never
@@ -893,9 +1109,9 @@ impl K3sManager {
             .await;
         // Best effort: a transient Docker listing failure must not skip the
         // host-state, network, volume and kubeconfig cleanup that follows.
-        match self.owned_pod_containers(&pod_uids).await {
+        match self.owned_pod_containers(pod_docker, &pod_uids).await {
             Ok((mine, foreign)) => {
-                self.docker.remove_containers(&mine).await;
+                pod_docker.remove_containers(&mine).await;
                 if foreign > 0 {
                     let _ = output_tx
                         .send(OutputLine::info(format!(
@@ -914,6 +1130,7 @@ impl K3sManager {
                     .await;
             }
         }
+        self.close_pod_relay(relay).await;
 
         // Kubelet and local-path mounts made inside the k3s container propagate
         // into the host mount namespace (/var/lib/docker is bind-mounted
@@ -972,9 +1189,9 @@ impl K3sManager {
         rancher_volume_result?;
         pv_volume_result?;
         kubeconfig_result?;
-        snapshot_result?;
 
         crate::cluster::registry::release_index(&self.config.cluster_name);
+        snapshot_result?;
 
         let _ = output_tx
             .send(OutputLine::success("K3s cluster deleted"))
@@ -1059,13 +1276,13 @@ impl K3sManager {
     /// which carries no mounts of its own.
     async fn owned_pod_containers(
         &self,
+        docker: &DockerManager,
         kubelet_pod_uids: &[String],
     ) -> Result<(Vec<String>, usize)> {
         let docker_root = self.docker.get_docker_root_dir().await;
         let pods_dir = format!("{}/pods/", self.config.kubelet_root_dir(&docker_root));
-        let containers = self.docker.list_containers_with_mounts("k8s_").await?;
-        let labelled: HashSet<String> = self
-            .docker
+        let containers = docker.list_containers_with_mounts("k8s_").await?;
+        let labelled: HashSet<String> = docker
             .list_cluster_pod_containers(&self.config.cluster_name)
             .await
             .into_iter()
@@ -1194,7 +1411,7 @@ impl K3sManager {
         };
 
         if let Err(e) = self.docker.run_container(&run_config).await {
-            tracing::warn!(error = %e, "Failed to start host cleanup container");
+            tracing::warn!(error = %format!("{:#}", e), "Failed to start host cleanup container");
             return;
         }
 
@@ -1333,6 +1550,34 @@ mod tests {
     }
 
     #[test]
+    fn pv_duplicate_pattern_matches_only_self_binds_of_this_cluster() {
+        let pattern = K3sManager::pv_duplicate_pattern(&named("alpha"), "/var/lib/docker/");
+        let mount = |root: &str, cluster: &str| {
+            format!(
+                "407 29 253:1 {root} /var/lib/docker/volumes/{cluster}-local-pv-data/_data \
+                 rw,relatime shared:1 - ext4 /dev/vda1 rw"
+            )
+        };
+
+        // The data root on the root filesystem, and on one of its own
+        for prefix in ["/var/lib/docker", ""] {
+            let dir = |cluster| format!("{prefix}/volumes/{cluster}-local-pv-data/_data");
+            assert!(mount(&dir("alpha"), "alpha").contains(&pattern));
+            assert!(!mount(&dir("alpha-2"), "alpha-2").contains(&pattern));
+            assert!(!mount(&dir("my-alpha"), "my-alpha").contains(&pattern));
+        }
+        // A volume with a device or directory of its own
+        assert!(!mount("/", "alpha").contains(&pattern));
+        assert!(!mount("/srv/pv", "alpha").contains(&pattern));
+        // A pod's claim, mounted below the kubelet directory
+        assert!(
+            !"771 29 253:1 /var/lib/docker/volumes/alpha-local-pv-data/_data/pvc-1 \
+              /var/lib/docker/kubelet-alpha/pods/1/volumes/pvc-1 rw shared:1 - ext4 /dev/vda1 rw"
+                .contains(&pattern)
+        );
+    }
+
+    #[test]
     fn host_cleanup_script_targets_cluster_paths_only() {
         let script = K3sManager::host_cleanup_script(&named("alpha"), "/mnt/data/docker").unwrap();
 
@@ -1424,9 +1669,14 @@ mod tests {
     #[test]
     fn criproxy_prologue_waits_for_binary_and_socket() {
         let config = named("alpha");
-        let prologue = K3sManager::criproxy_prologue(&config);
+        let prologue = K3sManager::criproxy_prologue(&config, false);
 
         assert!(prologue.contains("--cluster alpha"));
+        // The mounted socket on the daemon's own machine, the VM's raw one
+        // when the client only has a forwarded socket
+        assert!(prologue.contains("--upstream /var/run/docker-host.sock "));
+        assert!(K3sManager::criproxy_prologue(&config, true)
+            .contains("--upstream /proc/1/root/run/docker.sock "));
         // An older proxy baked into the image or a snapshot must not start:
         // the shell compares the version numerically.
         let version: u32 = K3sManager::CRIPROXY_VERSION

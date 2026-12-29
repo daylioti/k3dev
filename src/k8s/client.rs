@@ -66,6 +66,52 @@ pub struct K8sClient {
     client: Client,
 }
 
+/// Client settings for the cluster `context` names in the file `kubeconfig`,
+/// inferred from the environment when neither is given.
+///
+/// The cluster runs on this machine or the Docker host, so a proxy variable
+/// is not meant for it. kube would use one for every cluster whose entry has
+/// no `proxy-url`; such entries get a stand-in, which is taken out again.
+pub(crate) async fn cluster_client_config(
+    kubeconfig: Option<&str>,
+    context: Option<&str>,
+) -> Result<Config> {
+    const NO_PROXY: &str = "http://no-proxy";
+
+    let path = kubeconfig.filter(|s| !s.is_empty());
+    let context = context.filter(|s| !s.is_empty());
+
+    let mut kubeconfig = if path.is_none() && context.is_none() {
+        match Kubeconfig::read() {
+            Ok(kubeconfig) => kubeconfig,
+            // Leaves the environment of a pod to try
+            Err(_) => return Ok(Config::infer().await?),
+        }
+    } else {
+        let expanded = match path {
+            Some(p) => expand_home(Path::new(p))?,
+            None => dirs::home_dir()
+                .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?
+                .join(".kube")
+                .join("config"),
+        };
+        Kubeconfig::read_from(&expanded)?
+    };
+    for cluster in &mut kubeconfig.clusters {
+        if let Some(cluster) = &mut cluster.cluster {
+            let own = cluster.proxy_url.take().filter(|url| !url.is_empty());
+            cluster.proxy_url = Some(own.unwrap_or_else(|| NO_PROXY.to_string()));
+        }
+    }
+    let options = KubeConfigOptions {
+        context: context.map(String::from),
+        ..Default::default()
+    };
+    let mut config = Config::from_custom_kubeconfig(kubeconfig, &options).await?;
+    config.proxy_url = config.proxy_url.filter(|url| *url != NO_PROXY);
+    Ok(config)
+}
+
 impl K8sClient {
     /// Create a new K8s client.
     ///
@@ -75,27 +121,7 @@ impl K8sClient {
     /// `current-context` happens to be, which with several k3dev clusters means
     /// talking to the wrong one.
     pub async fn new(kubeconfig: Option<&str>, context: Option<&str>) -> Result<Self> {
-        let path = kubeconfig.filter(|s| !s.is_empty());
-        let context = context.filter(|s| !s.is_empty());
-
-        let config = if path.is_none() && context.is_none() {
-            Config::infer().await?
-        } else {
-            let expanded = match path {
-                Some(p) => expand_home(Path::new(p))?,
-                None => dirs::home_dir()
-                    .ok_or_else(|| anyhow::anyhow!("Cannot find home directory"))?
-                    .join(".kube")
-                    .join("config"),
-            };
-            let kubeconfig_data = Kubeconfig::read_from(&expanded)?;
-            let config_options = KubeConfigOptions {
-                context: context.map(String::from),
-                ..Default::default()
-            };
-            Config::from_custom_kubeconfig(kubeconfig_data, &config_options).await?
-        };
-
+        let config = cluster_client_config(kubeconfig, context).await?;
         let client = Client::try_from(config)?;
 
         Ok(Self { client })
@@ -569,8 +595,47 @@ fn parse_k8s_quantity(quantity: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::K8sClient;
+    use super::{cluster_client_config, K8sClient};
     use k8s_openapi::api::core::v1::{Pod, PodSpec, PodStatus};
+
+    /// Neither a proxy k3dev could not use nor one it could not even parse
+    #[tokio::test]
+    async fn proxy_variables_do_not_concern_the_cluster() {
+        if !crate::cluster::test_env::with_vars(
+            "k8s::client::tests::proxy_variables_do_not_concern_the_cluster",
+            &[
+                ("HTTPS_PROXY", "not a url"),
+                ("https_proxy", "http://127.0.0.1:9"),
+                ("http_proxy", "http://127.0.0.1:9"),
+            ],
+        ) {
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("k3dev-proxy-{}.yaml", std::process::id()));
+        std::fs::write(
+            &file,
+            r#"{"apiVersion": "v1", "kind": "Config", "current-context": "a",
+  "clusters": [{"name": "a", "cluster": {"server": "https://127.0.0.1:6443"}},
+               {"name": "b", "cluster": {"server": "https://far:6443", "proxy-url": "http://own:3128"}}],
+  "users": [{"name": "u", "user": {"token": "t"}}],
+  "contexts": [{"name": "a", "context": {"cluster": "a", "user": "u"}},
+               {"name": "b", "context": {"cluster": "b", "user": "u"}}]}"#,
+        )
+        .unwrap();
+        let path = file.to_string_lossy();
+        let own = cluster_client_config(Some(&path), Some("a")).await;
+        let client = K8sClient::new(Some(&path), Some("a")).await;
+        std::env::set_var("KUBECONFIG", &file);
+        let inferred = cluster_client_config(None, None).await;
+        // What the kubeconfig itself says stays
+        let other = cluster_client_config(Some(&path), Some("b")).await;
+        std::fs::remove_file(&file).unwrap();
+
+        assert_eq!(own.unwrap().proxy_url, None);
+        assert!(client.is_ok());
+        assert_eq!(inferred.unwrap().proxy_url, None);
+        assert_eq!(other.unwrap().proxy_url.unwrap().host(), Some("own"));
+    }
 
     fn pod(node_name: Option<&str>) -> Pod {
         Pod {

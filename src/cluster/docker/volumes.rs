@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
-use super::DockerManager;
+use super::{container_mounts, DockerManager};
 
 /// PVC directory name format: pvc-<uuid>_<namespace>_<pvc-name>
 const PVC_DIR_PREFIX: &str = "pvc-";
@@ -25,7 +25,7 @@ impl DockerManager {
     /// with Docker container mounts.
     ///
     /// 1. `docker exec` to list PVC directories and get sizes (avoids permission issues)
-    /// 2. Call list_containers_with_mounts to map pods to PVCs
+    /// 2. Call list_pod_containers to map pods to PVCs
     pub async fn get_volume_stats(
         &self,
         container_name: &str,
@@ -71,10 +71,11 @@ impl DockerManager {
         }
 
         // Get pod-to-PVC mapping from Docker container mounts
-        let container_mounts = self
-            .list_containers_with_mounts("k8s_")
-            .await
-            .unwrap_or_default();
+        let container_mounts = container_mounts(
+            self.list_pod_containers(container_name)
+                .await
+                .unwrap_or_default(),
+        );
 
         // Build a map: PVC dir name -> list of pod names.
         // Mount sources use the PV name (pvc-<uuid>) not the full dir name (pvc-<uuid>_ns_name),

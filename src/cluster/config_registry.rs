@@ -7,14 +7,16 @@
 //! cluster from, is remembered here.
 //!
 //! Kept separate from `clusters.json` on purpose: that file pins each cluster's
-//! CIDR index and a corrupt or reshaped copy would silently re-index a running
-//! cluster onto a different subnet. This one is pure UI convenience — losing it
-//! only shortens the switcher list.
+//! CIDR index, and nothing runs without it once it is damaged. This one is pure
+//! UI convenience — losing it only shortens the switcher list.
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use super::{registry, ClusterConfig};
 
 /// What the switcher needs to render and open one cluster
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,57 +32,46 @@ pub struct ConfigEntry {
 }
 
 fn registry_path() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".k3dev")
-        .join("configs.json")
+    ClusterConfig::state_dir().join("configs.json")
 }
 
-fn load() -> BTreeMap<String, ConfigEntry> {
-    std::fs::read_to_string(registry_path())
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-/// Write the registry atomically (temp file + rename).
-///
-/// Writing in place lets two processes saving at once interleave into invalid
-/// JSON, which loads as empty and the next save then persists.
-fn save(map: &BTreeMap<String, ConfigEntry>) {
-    let path = registry_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let json = match serde_json::to_string_pretty(map) {
-        Ok(json) => json,
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to serialize config registry");
-            return;
-        }
-    };
-
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    if let Err(e) = std::fs::write(&tmp, json) {
-        tracing::warn!(error = %e, path = %tmp.display(), "Failed to persist config registry");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        tracing::warn!(error = %e, path = %path.display(), "Failed to persist config registry");
-        let _ = std::fs::remove_file(&tmp);
-    }
+fn load(path: &Path) -> Result<BTreeMap<String, ConfigEntry>> {
+    registry::read_state(path).with_context(|| {
+        format!(
+            "The list of cluster configs {} cannot be used, and k3dev left it as it is. Repair \
+             it, or delete it: opening or starting a cluster lists that cluster again",
+            path.display()
+        )
+    })
 }
 
 /// Every recorded cluster, name → config entry.
-pub fn all() -> BTreeMap<String, ConfigEntry> {
-    load()
+pub fn all() -> Result<BTreeMap<String, ConfigEntry>> {
+    load(&registry_path())
 }
 
-/// Remember which config file defines `cluster_name`.
+/// Remember which config file defines `cluster_name`. Nothing about a cluster
+/// follows from this file, so callers report an error and carry on.
 ///
 /// The path is absolutised: the switcher may be opened from a different working
 /// directory than the one the config was originally loaded from.
-pub fn record(cluster_name: &str, config_path: &Path, domain: &str, api_port: u16) {
+pub fn record(cluster_name: &str, config_path: &Path, domain: &str, api_port: u16) -> Result<()> {
+    record_in(
+        &registry_path(),
+        cluster_name,
+        config_path,
+        domain,
+        api_port,
+    )
+}
+
+fn record_in(
+    path: &Path,
+    cluster_name: &str,
+    config_path: &Path,
+    domain: &str,
+    api_port: u16,
+) -> Result<()> {
     let config_path =
         std::fs::canonicalize(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let last_used = SystemTime::now()
@@ -88,8 +79,8 @@ pub fn record(cluster_name: &str, config_path: &Path, domain: &str, api_port: u1
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let _lock = super::registry::lock_file(&registry_path());
-    let mut map = load();
+    let _lock = registry::lock_file(path);
+    let mut map = load(path)?;
     map.insert(
         cluster_name.to_string(),
         ConfigEntry {
@@ -99,5 +90,31 @@ pub fn record(cluster_name: &str, config_path: &Path, domain: &str, api_port: u1
             last_used,
         },
     );
-    save(&map);
+    registry::write_state(path, &map)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_list_is_refused_and_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("k3dev-configs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("configs.json");
+        let record = |name| record_in(&path, name, Path::new("/project/k3dev.yml"), "a.dev", 6443);
+
+        for content in ["", "not json", "{\"alpha\": {\"config_pa"] {
+            std::fs::write(&path, content).unwrap();
+            let error = format!("{:#}", record("alpha").unwrap_err());
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        record("alpha").unwrap();
+        record("beta").unwrap();
+        assert!(load(&path).unwrap().keys().eq(["alpha", "beta"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

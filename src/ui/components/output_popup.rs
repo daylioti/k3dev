@@ -84,9 +84,14 @@ impl OutputPopup {
         self.interactive || !self.tty.pending().is_empty()
     }
 
-    pub fn add_line(&mut self, mut line: OutputLine) {
-        line.content = sanitize(&line.content);
-        self.lines.push(line);
+    /// Add output; an explained error comes as one piece of several lines
+    pub fn add_line(&mut self, line: OutputLine) {
+        for content in line.content.trim_end_matches('\n').split('\n') {
+            self.lines.push(OutputLine {
+                content: sanitize(content),
+                ..line
+            });
+        }
         self.scroll_to_bottom_if_at_end();
     }
 
@@ -391,6 +396,13 @@ mod tty_tests {
         popup.push_tty("Enter MFA code: ");
         assert_eq!(popup.tty.pending(), "Enter MFA code: ");
         assert!(contents(&popup).is_empty());
+    }
+
+    #[test]
+    fn a_message_of_several_lines_keeps_them() {
+        let mut popup = OutputPopup::new();
+        popup.add_line(OutputLine::error("broken\n\nTo fix: x\n"));
+        assert_eq!(contents(&popup), vec!["broken", "", "To fix: x"]);
     }
 
     #[test]

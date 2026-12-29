@@ -6,9 +6,9 @@ use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
 use kube::api::{Api, DynamicObject, ListParams, Patch, PatchParams, PostParams};
-use kube::config::{KubeConfigOptions, Kubeconfig};
+use kube::config::Kubeconfig;
 use kube::discovery::ApiResource;
-use kube::{Client, Config};
+use kube::Client;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -71,51 +71,19 @@ impl KubeOps {
         self
     }
 
-    /// Build a client config, honoring the bound context when one is set and
-    /// falling back to ambient inference otherwise.
-    async fn build_config(&self) -> Result<Config> {
-        let context = self.context.as_deref().filter(|s| !s.is_empty());
-        let kubeconfig_path = self.kubeconfig.as_deref().filter(|s| !s.is_empty());
-
-        if context.is_none() && kubeconfig_path.is_none() {
-            return Ok(Config::infer().await?);
-        }
-
-        let path = match kubeconfig_path {
-            Some(p) => crate::config::expand_home(std::path::Path::new(p))?,
-            None => dirs::home_dir()
-                .ok_or_else(|| anyhow!("Cannot find home directory"))?
-                .join(".kube")
-                .join("config"),
-        };
-
-        let kubeconfig = Kubeconfig::read_from(&path)?;
-        let options = KubeConfigOptions {
-            context: context.map(String::from),
-            ..Default::default()
-        };
-        Ok(Config::from_custom_kubeconfig(kubeconfig, &options).await?)
-    }
-
     /// Get or create the kube client
     async fn client(&mut self) -> Result<&Client> {
         if self.client.is_none() {
-            let config = self.build_config().await?;
+            let config = crate::k8s::cluster_client_config(
+                self.kubeconfig.as_deref(),
+                self.context.as_deref(),
+            )
+            .await?;
             let client = Client::try_from(config)?;
             self.client = Some(client);
         }
         // Safety: client is guaranteed to be Some after the above initialization
         Ok(self.client.as_ref().expect("client was just initialized"))
-    }
-
-    /// Try to get client, returns None if cluster not accessible
-    async fn try_client(&mut self) -> Option<&Client> {
-        if self.client.is_none() {
-            let config = self.build_config().await.ok()?;
-            let client = Client::try_from(config).ok()?;
-            self.client = Some(client);
-        }
-        self.client.as_ref()
     }
 
     // ==================== Deployment Operations ====================
@@ -187,14 +155,11 @@ impl KubeOps {
 
     // ==================== Service Operations ====================
 
-    /// Check if a service exists
-    pub async fn service_exists(&mut self, name: &str, namespace: &str) -> bool {
-        if let Some(client) = self.try_client().await {
-            let services: Api<Service> = Api::namespaced(client.clone(), namespace);
-            services.get(name).await.is_ok()
-        } else {
-            false
-        }
+    /// Check if a service exists. An error means the cluster could not tell.
+    pub async fn service_exists(&mut self, name: &str, namespace: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let services: Api<Service> = Api::namespaced(client.clone(), namespace);
+        Ok(services.get_opt(name).await?.is_some())
     }
 
     // ==================== Namespace Operations ====================
@@ -406,7 +371,7 @@ impl KubeOps {
                 }
                 Ok(result)
             }
-            Err(_) => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -456,7 +421,9 @@ impl KubeOps {
                 }
                 Ok(result)
             }
-            Err(_) => Ok(Vec::new()), // CRD might not exist
+            // The CRD is not installed
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -601,20 +568,14 @@ impl KubeOps {
         standalone: &Kubeconfig,
         name: &str,
     ) -> Result<()> {
-        // Never fall back to an empty config on a parse failure: writing that
-        // back would replace every context the user has with just this one.
-        // (An empty or missing file legitimately parses as the default.)
-        let mut merged = if path.exists() {
-            Kubeconfig::read_from(path).with_context(|| {
-                format!(
-                    "Failed to parse existing kubeconfig {}; refusing to overwrite it",
-                    path.display()
-                )
-            })?
-        } else {
-            Kubeconfig::default()
-        };
+        let (standalone, name) = (standalone.clone(), name.to_string());
+        Self::update_kubeconfig(path, move |merged| {
+            Self::merge_entries(merged, &standalone, &name)
+        })
+        .await
+    }
 
+    fn merge_entries(merged: &mut Kubeconfig, standalone: &Kubeconfig, name: &str) {
         merged.clusters.retain(|c| c.name != name);
         merged.clusters.extend(standalone.clusters.iter().cloned());
         merged.auth_infos.retain(|a| a.name != name);
@@ -642,8 +603,83 @@ impl KubeOps {
         if merged.kind.is_none() {
             merged.kind = Some("Config".to_string());
         }
+    }
 
-        Self::write_kubeconfig(path, &merged).await
+    /// Change a kubeconfig that other k3dev processes may be changing too.
+    ///
+    /// The lock spans reading and writing: two clusters starting at once would
+    /// otherwise both read the same file, and the second write would drop the
+    /// first one's entries. It is taken on the directory because the file is
+    /// replaced by rename, and so that no lock file is left in `~/.kube`
+    /// (kubectl takes an existing `config.lock` for its own and gives up).
+    ///
+    /// Best effort: where the lock cannot be taken, such as on a network home
+    /// directory without lock support, the update goes ahead unlocked.
+    async fn update_kubeconfig(
+        path: &std::path::Path,
+        change: impl FnOnce(&mut Kubeconfig) + Send + 'static,
+    ) -> Result<()> {
+        let path = path.to_path_buf();
+        // Waiting for the lock blocks
+        tokio::task::spawn_blocking(move || {
+            let dir = path.parent().unwrap_or(std::path::Path::new("."));
+            std::fs::create_dir_all(dir)?;
+            let lock = std::fs::File::open(dir).and_then(|dir| dir.lock().map(|()| dir));
+            if let Err(e) = &lock {
+                tracing::warn!(error = %e, path = %path.display(), "Failed to lock kubeconfig");
+            }
+
+            // Never fall back to an empty config on a parse failure: writing that
+            // back would replace every context the user has with just this one.
+            // (An empty or missing file legitimately parses as the default.)
+            let mut config = if path.exists() {
+                Kubeconfig::read_from(&path).with_context(|| {
+                    format!(
+                        "Failed to parse existing kubeconfig {}; refusing to overwrite it",
+                        path.display()
+                    )
+                })?
+            } else {
+                Kubeconfig::default()
+            };
+            change(&mut config);
+            Self::replace_kubeconfig(&path, &config)
+        })
+        .await
+        .context("Kubeconfig update task failed")?
+    }
+
+    /// Write a kubeconfig in one step (temp file + rename), so that nobody
+    /// reads half of it, with owner-only permissions from the start.
+    fn replace_kubeconfig(path: &std::path::Path, config: &Kubeconfig) -> Result<()> {
+        use std::io::Write;
+
+        let yaml = serde_yml::to_string(config)?;
+        // Replace the file a symlink points to, not the link
+        let path = &path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let dir = path.parent().unwrap_or(std::path::Path::new("."));
+        let tmp = dir.join(format!(".k3dev-kubeconfig.{}.tmp", std::process::id()));
+
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let replaced = options
+            .open(&tmp)
+            .and_then(|mut file| file.write_all(yaml.as_bytes()))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = replaced {
+            // A file mounted on its own (a dev container) cannot be replaced
+            tracing::debug!(error = %e, path = %path.display(), "Writing kubeconfig in place");
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(path, yaml)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(())
     }
 
     /// Write a kubeconfig with owner-only permissions
@@ -651,15 +687,7 @@ impl KubeOps {
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        tokio::fs::write(path, serde_yml::to_string(config)?).await?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
-
-        Ok(())
+        Self::replace_kubeconfig(path, config)
     }
 
     /// Remove cluster, context, and user entries from kubeconfig
@@ -678,27 +706,21 @@ impl KubeOps {
             return Ok(());
         }
 
-        let mut kubeconfig = Kubeconfig::read_from(&kubeconfig_path)?;
+        let (cluster_name, context_name, user_name) = (
+            cluster_name.to_string(),
+            context_name.to_string(),
+            user_name.to_string(),
+        );
+        Self::update_kubeconfig(&kubeconfig_path, move |kubeconfig| {
+            kubeconfig.clusters.retain(|c| c.name != cluster_name);
+            kubeconfig.contexts.retain(|c| c.name != context_name);
+            kubeconfig.auth_infos.retain(|a| a.name != user_name);
 
-        kubeconfig.clusters.retain(|c| c.name != cluster_name);
-        kubeconfig.contexts.retain(|c| c.name != context_name);
-        kubeconfig.auth_infos.retain(|a| a.name != user_name);
-
-        if kubeconfig.current_context.as_deref() == Some(context_name) {
-            kubeconfig.current_context = kubeconfig.contexts.first().map(|c| c.name.clone());
-        }
-
-        let yaml_content = serde_yml::to_string(&kubeconfig)?;
-        tokio::fs::write(&kubeconfig_path, yaml_content).await?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&kubeconfig_path, perms)?;
-        }
-
-        Ok(())
+            if kubeconfig.current_context.as_deref() == Some(context_name.as_str()) {
+                kubeconfig.current_context = kubeconfig.contexts.first().map(|c| c.name.clone());
+            }
+        })
+        .await
     }
 }
 
@@ -777,6 +799,7 @@ pub struct IngressRouteInfo {
 #[cfg(test)]
 mod kubeconfig_tests {
     use super::*;
+    use crate::cluster::ClusterConfig;
     use kube::config::Kubeconfig;
 
     /// k3s emits everything under the name `default`
@@ -825,7 +848,7 @@ current-context: default
 
     #[tokio::test]
     async fn merge_keeps_unrelated_contexts_and_refreshes_stale_own_entry() {
-        let dir = std::env::temp_dir().join("k3dev-kubeconfig-merge-test");
+        let dir = ClusterConfig::state_dir().join("kubeconfig-merge-test");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("config");
         tokio::fs::write(
@@ -870,7 +893,7 @@ current-context: work
     /// empty would write this cluster back over every context the user has.
     #[tokio::test]
     async fn merge_refuses_to_clobber_a_kubeconfig_it_cannot_parse() {
-        let dir = std::env::temp_dir().join("k3dev-kubeconfig-broken-test");
+        let dir = ClusterConfig::state_dir().join("kubeconfig-broken-test");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("config");
         let broken = "clusters: [oops\n";
@@ -892,7 +915,7 @@ current-context: work
     /// produce this cluster's entries.
     #[tokio::test]
     async fn merge_into_an_empty_file_writes_this_cluster() {
-        let dir = std::env::temp_dir().join("k3dev-kubeconfig-empty-test");
+        let dir = ClusterConfig::state_dir().join("kubeconfig-empty-test");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("config");
         tokio::fs::write(&path, "").await.unwrap();
@@ -908,5 +931,60 @@ current-context: work
         assert_eq!(merged.contexts.len(), 1);
         assert_eq!(merged.contexts[0].name, "k3dev");
         assert_eq!(merged.current_context, Some("k3dev".to_string()));
+    }
+
+    /// Clusters started side by side all have to end up in the file
+    #[tokio::test]
+    async fn concurrent_merges_keep_every_cluster() {
+        let dir =
+            std::env::temp_dir().join(format!("k3dev-kubeconfig-race-{}", std::process::id()));
+        let path = dir.join("config");
+
+        let merges = (0..16).map(|i| {
+            let path = path.clone();
+            tokio::spawn(async move {
+                let name = format!("cluster-{i}");
+                let standalone =
+                    KubeOps::rename_kubeconfig_entries(k3s_yaml(), &name, "https://127.0.0.1:6443")
+                        .unwrap();
+                KubeOps::merge_kubeconfig_entries(&path, &standalone, &name)
+                    .await
+                    .unwrap();
+            })
+        });
+        for merge in futures_util::future::join_all(merges).await {
+            merge.unwrap();
+        }
+
+        let merged = Kubeconfig::read_from(&path).unwrap();
+        // Nothing but the kubeconfig is left in the user's directory
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(merged.contexts.len(), 16);
+        assert_eq!(files, 1);
+    }
+
+    /// A kubeconfig kept elsewhere (a dotfiles repo) stays a link to it
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writing_through_a_symlink_keeps_the_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("k3dev-kubeconfig-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let (real, link) = (dir.join("real/config"), dir.join("config"));
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        KubeOps::write_kubeconfig(&link, &k3s_yaml()).await.unwrap();
+
+        let is_link = link.is_symlink();
+        let written = Kubeconfig::read_from(&real).unwrap();
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(is_link);
+        assert_eq!(written.clusters.len(), 1);
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

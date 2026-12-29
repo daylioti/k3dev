@@ -26,6 +26,7 @@ use regex::Regex;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::app::AppMessage;
@@ -33,16 +34,15 @@ use crate::cluster::DockerManager;
 
 use sidecar::build_capture_config;
 
-/// Resolve a `CaptureTarget` to a Docker container name/id.
-async fn resolve_target(
-    docker: &DockerManager,
-    target: &CaptureTarget,
-    cgroup_root: &str,
-) -> Result<String> {
-    match target {
+/// How long the daemon gets to remove the sidecar
+const SIDECAR_REMOVAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Resolve the spec's target to a Docker container name/id.
+async fn resolve_target(docker: &DockerManager, spec: &CaptureSpec) -> Result<String> {
+    match &spec.target {
         CaptureTarget::Pod { pod, namespace } => {
             docker
-                .find_pod_pause_container(pod, namespace, cgroup_root)
+                .find_pod_pause_container(pod, namespace, &spec.k3s_container, &spec.cgroup_root)
                 .await
         }
         CaptureTarget::Container(name) => {
@@ -73,13 +73,15 @@ fn sidecar_name() -> String {
 ///    or `CaptureFailed` when it stops.
 ///
 /// The caller cancels via the supplied `CancellationToken`; capture events come
-/// back through `msg_tx` as `AppMessage::Capture*` variants.
+/// back through `msg_tx` as `AppMessage::Capture*` variants. The sidecar is gone
+/// once the final one is sent, or the returned task has finished; a process
+/// that exits before that leaves it running.
 pub async fn start_capture(
     spec: CaptureSpec,
     docker: Arc<DockerManager>,
     msg_tx: mpsc::Sender<AppMessage>,
     cancel: CancellationToken,
-) -> Result<()> {
+) -> Result<JoinHandle<()>> {
     // Make sure the output directory exists before we kick off any Docker work.
     if let Some(parent) = spec.output_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -90,7 +92,7 @@ pub async fn start_capture(
     let sidecar_name = sidecar_name();
 
     let docker_for_task = Arc::clone(&docker);
-    tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         if let Err(e) =
             run_capture(spec, sidecar_name, docker_for_task, msg_tx.clone(), cancel).await
         {
@@ -98,9 +100,7 @@ pub async fn start_capture(
                 .send(AppMessage::CaptureFailed(format!("{:#}", e)))
                 .await;
         }
-    });
-
-    Ok(())
+    }))
 }
 
 async fn run_capture(
@@ -111,7 +111,7 @@ async fn run_capture(
     cancel: CancellationToken,
 ) -> Result<()> {
     // 1. Resolve target container.
-    let target_id = resolve_target(&docker, &spec.target, &spec.cgroup_root).await?;
+    let target_id = resolve_target(&docker, &spec).await?;
     let _ = msg_tx
         .send(AppMessage::CaptureStatus(format!("Target: {}", target_id)))
         .await;
@@ -135,10 +135,11 @@ async fn run_capture(
                 spec.image
             )))
             .await;
-        docker
-            .pull_image(&spec.image)
-            .await
-            .with_context(|| format!("Failed to pull capture image {}", spec.image))?;
+        tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("Cancelled"),
+            pulled = docker.pull_image(&spec.image) => pulled
+                .with_context(|| format!("Failed to pull capture image {}", spec.image))?,
+        }
     }
 
     // 4. Build + start the sidecar.
@@ -171,20 +172,49 @@ async fn run_capture(
     //    If anything below fails, ensure we tear down the sidecar.
     let result = stream_to_file(&spec, &sidecar_name, &docker, &msg_tx, &cancel).await;
 
-    // Always make sure the sidecar is dead. AutoRemove on the container
-    // cleans up the filesystem entry once it stops.
-    let _ = docker.kill_container(&sidecar_name, "SIGTERM").await;
+    // Whoever hears that the capture ended may exit at once, which ends this
+    // task too, so the sidecar has to be gone before anyone is told.
+    let removed = remove_sidecar(&docker, &sidecar_name).await;
+    if let Err(e) = &removed {
+        tracing::error!(target: "capture", "{:#}", e);
+    }
+    let (bytes, packets) = result?;
+    removed?;
 
-    result
+    let _ = msg_tx
+        .send(AppMessage::CaptureComplete {
+            path: spec.output_path,
+            bytes,
+            packets,
+        })
+        .await;
+    Ok(())
 }
 
+/// Remove the sidecar and wait until it is gone.
+async fn remove_sidecar(docker: &DockerManager, name: &str) -> Result<()> {
+    // Fails when tcpdump exited on its own and AutoRemove came first
+    let removed = docker.remove_container(name, true).await;
+    let deadline = Instant::now() + SIDECAR_REMOVAL_TIMEOUT;
+    while !docker.container_missing(name).await {
+        if Instant::now() >= deadline {
+            removed?;
+            anyhow::bail!("The capture container {} is still there", name);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Ok(())
+}
+
+/// Write the sidecar's pcap stream to the output file until the capture ends.
+/// Returns the bytes written and the packets counted.
 async fn stream_to_file(
     spec: &CaptureSpec,
     sidecar_name: &str,
     docker: &DockerManager,
     msg_tx: &mpsc::Sender<AppMessage>,
     cancel: &CancellationToken,
-) -> Result<()> {
+) -> Result<(u64, Option<u64>)> {
     let mut file = File::create(&spec.output_path)
         .await
         .with_context(|| format!("Failed to open {}", spec.output_path.display()))?;
@@ -292,15 +322,7 @@ async fn stream_to_file(
     file.flush().await.ok();
     drop(file);
 
-    let _ = msg_tx
-        .send(AppMessage::CaptureComplete {
-            path: spec.output_path.clone(),
-            bytes: bytes_written,
-            packets: packets_seen,
-        })
-        .await;
-
-    Ok(())
+    Ok((bytes_written, packets_seen))
 }
 
 enum StepOutcome {

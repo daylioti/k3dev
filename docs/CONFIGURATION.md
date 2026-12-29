@@ -13,6 +13,11 @@ k3dev loads the first file it finds, in order:
 
 If none exist, built-in defaults are used. Format is YAML.
 
+A file given with `--config`, or found by this lookup, that cannot be used (it is
+missing, unreadable or invalid) is an error: k3dev names the file and the reason,
+and does nothing. It never goes on to the next location or to the defaults, which
+would act on another cluster.
+
 `k3dev start` can also start any cluster from its global copy; see
 [Global cluster configs](#global-cluster-configs).
 
@@ -208,7 +213,8 @@ context name. A bare `kubectl` in a hook therefore talks to the right cluster
 without depending on your global `current-context` — which k3dev deliberately
 never changes, and which may still point at a context left behind by a deleted
 cluster. Setting `KUBECONFIG` yourself in `hooks.env` overrides this and gives
-up that guarantee.
+up that guarantee. If the pinned kubeconfig is missing, hooks fail without
+being run; `k3dev start` writes it again, also for a running cluster.
 
 `on_snapshot_created` fires only when a snapshot is actually written — after the
 shallow snapshot taken right after a fresh cluster comes up, and after the deep
@@ -450,6 +456,10 @@ reproduces the k3s defaults exactly. Pod networking is namespaced inside each
 container, so overlapping ranges would not break anything, but distinct ones
 keep diagnostics honest and leave room for host routes.
 
+An unset `api_port` follows from the index too, so k3dev never guesses one: when
+`~/.k3dev/clusters.json` exists but cannot be read, commands fail, leave the
+file as it is and say how to restore it.
+
 ### Switching cluster in the TUI
 
 Press `c` (or click the `[name ▾]` badge at the top left, or pick
@@ -467,7 +477,8 @@ one started without a config file) is listed as `no config` and cannot be
 switched to until you open or start it once with `k3dev -c <file>`.
 
 Deleting `~/.k3dev/configs.json` only empties the switcher list; it has no
-effect on the clusters themselves.
+effect on the clusters themselves. When the file cannot be read, k3dev warns and
+leaves it as it is.
 
 ### Global cluster configs
 
@@ -490,6 +501,8 @@ cd ~ && k3dev start                # no k3dev.yml here: pick a cluster
   sections that changed and asks before replacing the copy (Enter means yes).
   The start itself always uses the config you started from. Without a terminal
   to ask on, the copy is left as it is.
+- **A refused start copies nothing.** Without a Docker daemon that k3dev can
+  use, there is no cluster for a copy to start again.
 - **Only project configs are copied.** Configs already in `~/.config/k3dev/`
   or `/etc/k3dev/` are global already.
 - **A copy runs from its project.** A copy's first line records the file it

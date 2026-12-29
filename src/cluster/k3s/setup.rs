@@ -34,8 +34,10 @@ impl K3sManager {
             .send(OutputLine::info("Waiting for k3s API..."))
             .await;
 
-        // Create HTTP client with short timeout and TLS disabled (self-signed cert)
+        // Create HTTP client with short timeout and TLS disabled (self-signed
+        // cert). A proxy could not reach the cluster.
         let client = reqwest::Client::builder()
+            .no_proxy()
             .danger_accept_invalid_certs(true)
             .timeout(Duration::from_millis(500))
             .build()
@@ -78,6 +80,8 @@ impl K3sManager {
                 }
             }
 
+            self.ensure_not_exited().await?;
+
             // Report progress every 5 seconds
             if last_progress_report.elapsed() >= Duration::from_secs(5) {
                 let elapsed = start_time.elapsed();
@@ -96,6 +100,19 @@ impl K3sManager {
         }
 
         Err(anyhow!("Timeout waiting for k3s API"))
+    }
+
+    /// Fail with the exit status and the last log lines once the cluster's
+    /// container has exited: nothing restarts it, so its API will not come up.
+    async fn ensure_not_exited(&self) -> Result<()> {
+        let name = &self.config.container_name;
+        let status = self.docker.container_status(name).await;
+        if !matches!(status.as_deref(), Some("exited" | "dead")) {
+            return Ok(());
+        }
+        let code = self.docker.container_exit_code(name).await;
+        let log = self.docker.container_log_tail(name, 10).await;
+        Err(anyhow!(exited_message(name, code, &log)))
     }
 
     /// Install socat in the k3s container using embedded static binary.
@@ -487,4 +504,33 @@ pub(crate) async fn ensure_net(docker: &DockerManager, container: &str) -> Resul
          or for another architecture)"
     );
     Ok(())
+}
+
+fn exited_message(name: &str, code: Option<i64>, log: &str) -> String {
+    let code = code.map_or("unknown".to_string(), |c| c.to_string());
+    let mut message = format!("k3s container {name} exited (status {code}) before its API came up");
+    let log = log.trim();
+    if !log.is_empty() {
+        message.push_str(". The end of its log:\n");
+        message.push_str(log);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_exited_container_is_reported_with_its_reason() {
+        assert_eq!(
+            exited_message("alpha-server", Some(1), "starting\nlevel=fatal\n"),
+            "k3s container alpha-server exited (status 1) before its API came up. \
+             The end of its log:\nstarting\nlevel=fatal"
+        );
+        assert_eq!(
+            exited_message("alpha-server", None, "\n"),
+            "k3s container alpha-server exited (status unknown) before its API came up"
+        );
+    }
 }

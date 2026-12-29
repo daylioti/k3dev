@@ -19,22 +19,38 @@ pub use stats::ContainerStats;
 use anyhow::{anyhow, Context, Result};
 use bollard::exec::{CreateExecOptions, StartExecOptions, StartExecResults};
 use bollard::models::{
-    ContainerConfig, ContainerCreateBody, ContainerSummary, HostConfig, HostConfigCgroupnsModeEnum,
-    Mount, MountBindOptions, MountBindOptionsPropagationEnum, MountType, NetworkConnectRequest,
-    NetworkCreateRequest, NetworkDisconnectRequest, PortBinding, PortMap, VolumeCreateRequest,
+    ContainerConfig, ContainerCreateBody, ContainerSummary, ContainerSummaryStateEnum, HostConfig,
+    HostConfigCgroupnsModeEnum, Mount, MountBindOptions, MountBindOptionsPropagationEnum,
+    MountType, NetworkConnectRequest, NetworkCreateRequest, NetworkDisconnectRequest, PortBinding,
+    PortMap, SystemInfo, SystemInfoCgroupDriverEnum, SystemVersion, VolumeCreateRequest,
 };
 use bollard::query_parameters::{
     CommitContainerOptions, CreateContainerOptions, CreateImageOptions, InspectContainerOptions,
     InspectImageOptions, InspectNetworkOptions, ListContainersOptions, ListImagesOptions,
-    RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions, StartContainerOptions,
-    StopContainerOptions,
+    LogsOptions, RemoveContainerOptions, RemoveImageOptions, RemoveVolumeOptions,
+    StartContainerOptions, StopContainerOptions,
 };
 use bollard::ClientVersion;
 use bollard::Docker;
 use futures_util::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use super::docker_relay::{self, RAW_DOCKER_SOCK};
+use super::platform::PlatformInfo;
+
+/// The way out for the user of an engine that no setting makes usable
+const USE_ROOTFUL_DOCKER: &str = "\
+Use Docker Engine running as a system service, with the 'cgroupfs' cgroup
+driver, or Docker Desktop. If it is installed already, point k3dev at its
+socket, for example:
+
+  export DOCKER_HOST=unix:///var/run/docker.sock
+
+To install it: https://docs.docker.com/engine/install/";
 
 /// Docker container and network management
 pub struct DockerManager {
@@ -42,6 +58,8 @@ pub struct DockerManager {
     pub(crate) client: Docker,
     /// CPU count of the daemon's machine, looked up on first use
     daemon_cpus: tokio::sync::OnceCell<f64>,
+    /// Answer of `runs_in_vm`, looked up on first use
+    in_vm: tokio::sync::OnceCell<bool>,
 }
 
 impl DockerManager {
@@ -52,39 +70,51 @@ impl DockerManager {
             socket_path,
             client,
             daemon_cpus: tokio::sync::OnceCell::new(),
+            in_vm: tokio::sync::OnceCell::new(),
         })
     }
 
     /// Build a DockerManager using the auto-detected host socket path.
     pub fn from_default_socket() -> Result<Self> {
-        Self::new(crate::cluster::PlatformInfo::find_docker_socket_sync())
+        Self::new(crate::cluster::PlatformInfo::find_docker_socket_sync()?)
     }
 
-    /// Connect to Docker using the resolved socket path.
-    /// Falls back to DOCKER_HOST / default if the path doesn't exist (TCP/remote).
+    /// Build a DockerManager for a relay on a loopback port of this machine
+    pub(crate) fn from_relay_port(port: u16) -> Result<Self> {
+        let url = format!("tcp://127.0.0.1:{}", port);
+        let client = Docker::connect_with_host(&url)
+            .with_context(|| format!("Failed to connect to Docker at {}", url))?;
+
+        Ok(Self {
+            socket_path: PathBuf::new(),
+            client,
+            daemon_cpus: tokio::sync::OnceCell::new(),
+            in_vm: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    /// Connect to Docker using the resolved socket path, or the URL of a
+    /// TCP/remote endpoint. A socket that doesn't exist is an error: whatever
+    /// else could be tried is another daemon.
     fn connect(socket_path: &Path) -> Result<Docker> {
-        // If the socket file exists on disk, connect directly to it.
-        // This handles Docker Desktop on macOS (~/.docker/run/docker.sock)
-        // and other non-default socket locations.
-        //
+        // The path is a placeholder then, and may still be that of another,
+        // local daemon.
+        if let Some(url) = crate::cluster::platform::docker_network_endpoint() {
+            return Docker::connect_with_host(&url)
+                .with_context(|| format!("Failed to connect to Docker at {}", url));
+        }
+
         // `connect_with_host` leaves requests unversioned, so the daemon answers
         // at its own API version until `negotiate_api_version` pins one. An
         // explicit version is sent as a `/vX.Y` path prefix, which every daemon
         // older than that version rejects.
-        if socket_path.exists() {
-            let uri = format!("unix://{}", socket_path.display());
-            return Docker::connect_with_host(&uri).with_context(|| {
-                format!(
-                    "Failed to connect to Docker socket at {}",
-                    socket_path.display()
-                )
-            });
-        }
-
-        // For TCP/remote Docker or when socket path is a placeholder,
-        // fall back to DOCKER_HOST env var or bollard defaults.
-        Docker::connect_with_defaults()
-            .context("Failed to connect to Docker. Check DOCKER_HOST or that Docker is running.")
+        let uri = format!("unix://{}", socket_path.display());
+        Docker::connect_with_host(&uri).with_context(|| {
+            format!(
+                "Failed to connect to Docker socket at {}. Check DOCKER_HOST or that Docker is running",
+                socket_path.display()
+            )
+        })
     }
 
     /// Negotiate Docker API version with the server.
@@ -156,6 +186,39 @@ impl DockerManager {
         }
     }
 
+    /// Whether the daemon runs in a VM of a desktop tool instead of on this
+    /// machine. The socket k3dev connects to is then a forward, which has no
+    /// counterpart at the same path in the VM and may hide pod containers, so
+    /// the k3s container has to reach the daemon through the VM's own socket.
+    ///
+    /// The daemon needs a Linux kernel, so a client on another system never
+    /// shares its machine. On Linux the daemon is asked, once.
+    pub async fn runs_in_vm(&self) -> Result<bool> {
+        if cfg!(not(target_os = "linux")) {
+            return Ok(true);
+        }
+        self.in_vm
+            .get_or_try_init(|| async {
+                let info = self
+                    .client
+                    .info()
+                    .await
+                    .context("Failed to read Docker system info")?;
+                let (kernel, memory) = PlatformInfo::local_machine();
+                let in_vm = PlatformInfo::is_other_machine(&info, kernel.as_deref(), memory);
+                tracing::debug!(
+                    in_vm,
+                    os = ?info.operating_system,
+                    name = ?info.name,
+                    kernel = ?info.kernel_version,
+                    "Located the Docker daemon"
+                );
+                Ok(in_vm)
+            })
+            .await
+            .copied()
+    }
+
     /// Check if Docker is accessible.
     /// Retries briefly to handle systemd socket activation delays.
     pub async fn is_accessible(&self) -> bool {
@@ -191,19 +254,84 @@ impl DockerManager {
         }
     }
 
-    /// Check that Docker's cgroup driver is cgroupfs (required for k3s-in-docker).
+    /// Refuse an engine k3s cannot work with.
+    ///
+    /// Shared by start and preflight, so that preflight never passes an engine
+    /// that start refuses.
+    pub async fn check_engine(&self) -> Result<()> {
+        let (info, version) = tokio::join!(self.client.info(), self.client.version());
+        // What the engine doesn't tell can't be detected, so it doesn't block
+        Self::ensure_supported(&info.unwrap_or_default(), &version.unwrap_or_default())
+    }
+
+    /// Check that the engine is a rootful Docker with the cgroupfs driver.
+    ///
+    /// What the engine is comes before its cgroup driver: Podman, rootless Docker
+    /// and Docker's snap don't read the system daemon's configuration, and no
+    /// driver makes them work. The driver `none` only exists in rootless Docker.
+    ///
+    /// The snap's dockerd runs in a mount namespace where its data root is a
+    /// slave mount, so Docker refuses the shared bind mount of it that pod
+    /// volumes depend on. Sharing it by hand is not enough: under
+    /// `no-new-privileges`, which kubelet sets for every pod sandbox, AppArmor
+    /// denies the change from the snap's profile to the container's.
+    ///
     /// k3s runs inside a container without systemd, so kubelet cannot use the
     /// systemd cgroup manager. Docker and kubelet must use the same driver.
-    pub async fn check_cgroup_driver(&self) -> Result<()> {
-        let driver = match self.client.info().await {
-            Ok(info) => info
-                .cgroup_driver
-                .map(|d| d.to_string())
-                .unwrap_or_else(|| "cgroupfs".to_string()),
-            Err(_) => return Ok(()), // Can't detect, don't block
-        };
+    fn ensure_supported(info: &SystemInfo, version: &SystemVersion) -> Result<()> {
+        let is_podman = version
+            .components
+            .iter()
+            .flatten()
+            .any(|c| c.name.starts_with("Podman"));
+        if is_podman {
+            anyhow::bail!(
+                "The Docker API k3dev is using is served by Podman, which k3dev does not support.\n\n\
+                 k3s runs in a privileged container and creates its pods through the same\n\
+                 API. Podman's version of it behaves differently from Docker's, so the\n\
+                 cluster would not start, whatever Podman's settings are.\n\n\
+                 {}",
+                USE_ROOTFUL_DOCKER
+            );
+        }
 
-        if driver == "systemd" {
+        let is_rootless = info
+            .security_options
+            .iter()
+            .flatten()
+            .any(|option| option.split(',').any(|part| part == "name=rootless"));
+        if is_rootless {
+            anyhow::bail!(
+                "Docker is running in rootless mode, which k3dev does not support.\n\n\
+                 k3s needs a privileged container that shares mounts and cgroups with the\n\
+                 host. A rootless daemon has no right to give it either, whatever its\n\
+                 cgroup driver is.\n\n\
+                 {}",
+                USE_ROOTFUL_DOCKER
+            );
+        }
+
+        // snapd runs dockerd with its data root in the snap's own data directory
+        let is_snap = info
+            .docker_root_dir
+            .as_deref()
+            .is_some_and(|root| root.starts_with("/var/snap/"));
+        if is_snap {
+            anyhow::bail!(
+                "Docker is installed as a snap, which k3dev does not support.\n\n\
+                 The pods of a cluster are containers of the same Docker. The snap's\n\
+                 confinement cannot share their volumes with it, and does not let it start\n\
+                 containers with the 'no-new-privileges' option, which every pod has. No\n\
+                 setting of the snap changes that.\n\n\
+                 Use Docker Engine from Docker's repository or your distribution's package,\n\
+                 with the 'cgroupfs' cgroup driver. It uses the same socket as the snap, so\n\
+                 turn the snap off first (this stops its containers and keeps its data):\n\n\
+                   sudo snap disable docker\n\n\
+                 To install it: https://docs.docker.com/engine/install/"
+            );
+        }
+
+        if info.cgroup_driver == Some(SystemInfoCgroupDriverEnum::SYSTEMD) {
             anyhow::bail!(
                 "Docker is using the 'systemd' cgroup driver, which is incompatible with k3dev.\n\n\
                  k3s runs inside a Docker container without systemd as init, so kubelet\n\
@@ -229,6 +357,20 @@ impl DockerManager {
             .inspect_container(name, None::<InspectContainerOptions>)
             .await
             .is_ok()
+    }
+
+    /// Whether the daemon answers that there is no such container, as opposed
+    /// to not answering
+    pub async fn container_missing(&self, name: &str) -> bool {
+        matches!(
+            self.client
+                .inspect_container(name, None::<InspectContainerOptions>)
+                .await,
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404,
+                ..
+            })
+        )
     }
 
     /// Check if a container is running
@@ -300,6 +442,21 @@ impl DockerManager {
             .and_then(|state| state.exit_code)
     }
 
+    /// Last `lines` lines a container wrote to stdout and stderr, best effort
+    pub async fn container_log_tail(&self, name: &str, lines: usize) -> String {
+        let options = LogsOptions {
+            stdout: true,
+            stderr: true,
+            tail: lines.to_string(),
+            ..Default::default()
+        };
+        self.client
+            .logs(name, Some(options))
+            .filter_map(|chunk| async { chunk.ok().map(|c| c.to_string()) })
+            .collect()
+            .await
+    }
+
     /// Start a stopped container
     ///
     /// Docker publishes host ports at start, so this is where a port conflict
@@ -347,6 +504,29 @@ impl DockerManager {
             macos: cfg!(target_os = "macos"),
             docker_error,
         })
+    }
+
+    /// Fail with the [`PortBindError`] that starting container `name` would end
+    /// in, if one of its host ports is taken.
+    ///
+    /// Binds each address the way Docker will, so it only answers for a daemon
+    /// that publishes on this machine. A port this user may not bind can't be
+    /// judged; whether it is taken shows when Docker binds it.
+    pub async fn ensure_ports_free(&self, name: &str, ports: &[PortMapping]) -> Result<()> {
+        let Some(port) = taken_port(ports) else {
+            return Ok(());
+        };
+        Err(anyhow::Error::new(PortBindError {
+            container: name.to_string(),
+            host_port: Some(port),
+            denied: false,
+            reused: false,
+            holder: self.container_publishing(port, name).await,
+            published: Vec::new(),
+            settings: Vec::new(),
+            macos: cfg!(target_os = "macos"),
+            docker_error: String::new(),
+        }))
     }
 
     /// Running container, other than `except`, that publishes host port `port`
@@ -425,19 +605,18 @@ impl DockerManager {
             .and_then(|config| config.image)
     }
 
-    /// Send a signal to a running container.
-    /// `signal` is a name like "SIGTERM" / "SIGKILL".
-    pub async fn kill_container(&self, name: &str, signal: &str) -> Result<()> {
-        use bollard::query_parameters::KillContainerOptions;
-        self.client
-            .kill_container(
-                name,
-                Some(KillContainerOptions {
-                    signal: signal.to_string(),
-                }),
-            )
+    /// Get the command a container was created with, as one string
+    pub async fn container_command(&self, name: &str) -> Result<String> {
+        let info = self
+            .client
+            .inspect_container(name, None::<InspectContainerOptions>)
             .await
-            .with_context(|| format!("Failed to send {} to container {}", signal, name))
+            .with_context(|| format!("Failed to inspect container {}", name))?;
+        Ok(info
+            .config
+            .and_then(|config| config.cmd)
+            .unwrap_or_default()
+            .join(" "))
     }
 
     /// Attach to a running container's multiplexed stdout/stderr stream.
@@ -486,15 +665,20 @@ impl DockerManager {
         &self,
         pod: &str,
         namespace: &str,
+        k3s_container: &str,
         cgroup_root: &str,
     ) -> Result<String> {
         let prefix = format!("k8s_POD_{}_{}_", pod, namespace);
-        let names = self.list_containers_by_prefix(&prefix).await?;
+        let containers = self.list_pod_containers(k3s_container).await?;
 
         // Pod names collide freely across clusters (`kube-system/coredns-…`
         // exists in every one), and Docker labels carry no cluster identity.
         // The cgroup parent kubelet assigns does, so filter on it.
-        for name in names.into_iter().filter(|n| n.starts_with(&prefix)) {
+        for name in containers
+            .iter()
+            .map(first_name)
+            .filter(|n| n.starts_with(&prefix))
+        {
             if self.container_in_cgroup_root(&name, cgroup_root).await {
                 return Ok(name);
             }
@@ -657,8 +841,7 @@ impl DockerManager {
     /// Returns a map of container_port -> host_port.
     ///
     /// Reads the live bindings, so it also resolves ports Docker allocated.
-    /// Only the macOS Docker relay needs that.
-    #[cfg(target_os = "macos")]
+    /// Only the Docker relay needs that.
     pub async fn get_container_ports(
         &self,
         container: &str,
@@ -748,38 +931,46 @@ impl DockerManager {
             .await
             .context("Failed to list containers with mounts")?;
 
-        let mut result = Vec::new();
-        for c in containers {
-            let container_name = c
-                .names
-                .as_ref()
-                .and_then(|n| n.first())
-                .map(|n| n.trim_start_matches('/').to_string())
-                .unwrap_or_default();
+        Ok(container_mounts(containers))
+    }
 
-            // Parse pod name from k8s container name
-            let parts: Vec<&str> = container_name.split('_').collect();
-            if parts.len() < 4 {
-                continue;
-            }
-            let pod_name = parts[2].to_string();
-
-            // Extract mount sources
-            let mounts = c
-                .mounts
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|m| Some(MountSource { source: m.source? }))
-                .collect();
-
-            result.push(ContainerMountInfo {
-                container_name,
-                pod_name,
-                mounts,
-            });
+    /// The daemon's pod containers, running or not, of every cluster on it.
+    ///
+    /// The socket of a daemon in a VM may leave some out: Docker Desktop's
+    /// hides every pod sandbox and all of `kube-system`, though it inspects
+    /// and joins them by name. The running k3s container reaches the daemon's
+    /// own socket, so the listing is asked for from inside it. Unlike a relay
+    /// that opens no port and leaves no container behind, which matters for
+    /// something the TUI does on its own every few seconds.
+    async fn list_pod_containers(&self, k3s_container: &str) -> Result<Vec<ContainerSummary>> {
+        if !docker_relay::needed_by(self).await? {
+            return self
+                .client
+                .list_containers(Some(ListContainersOptions {
+                    all: true,
+                    filters: Some(HashMap::from([(
+                        "name".to_string(),
+                        vec!["k8s_".to_string()],
+                    )])),
+                    ..Default::default()
+                }))
+                .await
+                .context("Failed to list pod containers");
         }
 
-        Ok(result)
+        // HTTP/1.0 has the daemon close the connection after an unchunked
+        // answer. `shut-none` keeps socat from closing its half after the
+        // request, which the daemon would take for a client that has gone.
+        let script = format!(
+            "printf 'GET /containers/json?all=1&filters=%s HTTP/1.0\\r\\n\\r\\n' '{}' \
+             | socat -t 10 - UNIX-CONNECT:{},shut-none",
+            "%7B%22name%22%3A%5B%22k8s_%22%5D%7D", RAW_DOCKER_SOCK,
+        );
+        let answer = self
+            .exec_in_container(k3s_container, &["/bin/sh", "-c", &script])
+            .await
+            .with_context(|| format!("Failed to list pod containers from {}", k3s_container))?;
+        parse_container_listing(&answer)
     }
 
     /// Force-remove the given containers in parallel (no need to stop first).
@@ -916,6 +1107,14 @@ impl DockerManager {
         Ok(())
     }
 
+    /// Check if a network exists
+    pub async fn network_exists(&self, name: &str) -> bool {
+        self.client
+            .inspect_network(name, None::<InspectNetworkOptions>)
+            .await
+            .is_ok()
+    }
+
     /// Remove a Docker network
     pub async fn remove_network(&self, name: &str) -> Result<()> {
         // Ignore errors - network might not exist
@@ -1004,6 +1203,11 @@ impl DockerManager {
         Ok(())
     }
 
+    /// Check if a volume exists
+    pub async fn volume_exists(&self, name: &str) -> bool {
+        self.client.inspect_volume(name).await.is_ok()
+    }
+
     /// Remove a Docker volume.
     ///
     /// The k3dev volume names are shared constants, so a stale container left
@@ -1067,7 +1271,7 @@ impl DockerManager {
     /// Pull a Docker image
     pub async fn pull_image(&self, image: &str) -> Result<()> {
         let options = Some(CreateImageOptions {
-            from_image: Some(image.to_string()),
+            from_image: Some(pull_reference(image)),
             ..Default::default()
         });
 
@@ -1099,17 +1303,17 @@ impl DockerManager {
 
     /// Get image architectures for all running k8s pod containers.
     /// Returns a map of "namespace/pod_name" → image architecture string.
-    pub async fn get_pod_image_architectures(&self, cgroup_root: &str) -> HashMap<String, String> {
-        let containers = match self
-            .client
-            .list_containers(Some(ListContainersOptions {
-                all: false,
-                ..Default::default()
-            }))
-            .await
-        {
+    pub async fn get_pod_image_architectures(
+        &self,
+        k3s_container: &str,
+        cgroup_root: &str,
+    ) -> HashMap<String, String> {
+        let containers = match self.list_pod_containers(k3s_container).await {
             Ok(c) => c,
-            Err(_) => return HashMap::new(),
+            Err(e) => {
+                tracing::debug!("No image architectures: {:#}", e);
+                return HashMap::new();
+            }
         };
 
         // Collect unique images and map pod keys to image names
@@ -1117,12 +1321,10 @@ impl DockerManager {
         let mut unique_images: HashSet<String> = HashSet::new();
 
         for container in &containers {
-            let name = container
-                .names
-                .as_ref()
-                .and_then(|n| n.first())
-                .map(|n| n.trim_start_matches('/').to_string())
-                .unwrap_or_default();
+            if container.state != Some(ContainerSummaryStateEnum::RUNNING) {
+                continue;
+            }
+            let name = first_name(container);
 
             // Only k8s workload containers (skip pause containers)
             if !name.starts_with("k8s_") || name.starts_with("k8s_POD_") {
@@ -1458,6 +1660,59 @@ impl DockerManager {
     }
 }
 
+/// First name of a listed container, without Docker's leading slash
+fn first_name(container: &ContainerSummary) -> String {
+    container
+        .names
+        .as_ref()
+        .and_then(|n| n.first())
+        .map(|n| n.trim_start_matches('/').to_string())
+        .unwrap_or_default()
+}
+
+/// Read the HTTP/1.0 answer to a container listing
+fn parse_container_listing(answer: &str) -> Result<Vec<ContainerSummary>> {
+    let (head, body) = answer
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| anyhow!("No answer from the Docker daemon: {}", answer.trim()))?;
+    let status = head.lines().next().unwrap_or_default();
+    if status.split(' ').nth(1) != Some("200") {
+        anyhow::bail!("Docker daemon answered {}: {}", status, body.trim());
+    }
+    serde_json::from_str(body).context("Failed to parse the container listing")
+}
+
+/// The volume mounts of listed containers, with the pod each belongs to.
+/// Parses the pod name from the container name format `k8s_{container}_{pod}_{namespace}_{uid}_{attempt}`.
+fn container_mounts(containers: Vec<ContainerSummary>) -> Vec<ContainerMountInfo> {
+    let mut result = Vec::new();
+    for c in containers {
+        let container_name = first_name(&c);
+
+        // Parse pod name from k8s container name
+        let parts: Vec<&str> = container_name.split('_').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let pod_name = parts[2].to_string();
+
+        // Extract mount sources
+        let mounts = c
+            .mounts
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| Some(MountSource { source: m.source? }))
+            .collect();
+
+        result.push(ContainerMountInfo {
+            container_name,
+            pod_name,
+            mounts,
+        });
+    }
+    result
+}
+
 /// Container with parsed pod info and volume mounts
 pub struct ContainerMountInfo {
     pub container_name: String,
@@ -1555,6 +1810,7 @@ pub struct PortBindError {
     /// Config settings that chose `host_port`, see [`name_port_settings`]
     settings: Vec<String>,
     macos: bool,
+    /// Empty when the port was found taken before Docker was asked
     docker_error: String,
 }
 
@@ -1642,7 +1898,9 @@ impl std::fmt::Display for PortBindError {
             [moving, freeing]
         };
 
-        write!(f, "\n\nDocker error: {}", self.docker_error)?;
+        if !self.docker_error.is_empty() {
+            write!(f, "\n\nDocker error: {}", self.docker_error)?;
+        }
         for (i, fix) in fixes.iter().flatten().enumerate() {
             if i == 0 {
                 write!(f, "\n\nTo fix:\n- {}", fix)?;
@@ -1653,6 +1911,18 @@ impl std::fmt::Display for PortBindError {
             }
         }
         Ok(())
+    }
+}
+
+/// The one image that running `image` uses. Without a tag or digest a container
+/// gets `latest`, while Docker's pull API fetches every tag of the repository.
+fn pull_reference(image: &str) -> String {
+    // A colon before the last slash belongs to the registry's port
+    let name = image.rsplit('/').next().unwrap_or(image);
+    if name.contains([':', '@']) {
+        image.to_string()
+    } else {
+        format!("{}:latest", image)
     }
 }
 
@@ -1750,6 +2020,19 @@ fn host_port_of(address: &str) -> Option<u16> {
     digits.parse().ok().filter(|port| *port != 0)
 }
 
+/// The first host port in `ports` that something on this machine listens on
+fn taken_port(ports: &[PortMapping]) -> Option<u16> {
+    ports.iter().find_map(|mapping| {
+        let ip = if mapping.loopback {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        let err = TcpListener::bind((ip, mapping.host)).err()?;
+        (err.kind() == ErrorKind::AddrInUse).then_some(mapping.host)
+    })
+}
+
 /// Name of the container, other than `except`, that publishes host port `port`
 fn publisher_of(containers: &[ContainerSummary], port: u16, except: &str) -> Option<String> {
     containers.iter().find_map(|c| {
@@ -1794,6 +2077,39 @@ mod tests {
     use super::*;
     use bollard::models::PortSummary;
 
+    #[test]
+    fn a_container_listing_is_read_from_a_raw_http_answer() {
+        let answer = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                      [{\"Id\":\"0a1b\",\"Names\":[\"/k8s_POD_api_kube-system_uid_0\"],\
+                      \"State\":\"running\"}]\n";
+        let containers = parse_container_listing(answer).unwrap();
+        assert_eq!(containers.len(), 1);
+        assert_eq!(first_name(&containers[0]), "k8s_POD_api_kube-system_uid_0");
+        assert_eq!(
+            containers[0].state,
+            Some(ContainerSummaryStateEnum::RUNNING)
+        );
+
+        let refused = "HTTP/1.0 500 Internal Server Error\r\n\r\n{\"message\":\"broken\"}\n";
+        let error = parse_container_listing(refused).unwrap_err().to_string();
+        assert!(error.contains("500"), "{}", error);
+        assert!(error.contains("broken"), "{}", error);
+        assert!(parse_container_listing("").is_err());
+    }
+
+    #[test]
+    fn one_image_is_pulled_whatever_the_reference_leaves_out() {
+        for (image, pulled) in [
+            ("tools/shoot", "tools/shoot:latest"),
+            ("tools/shoot:v1", "tools/shoot:v1"),
+            ("localhost:5000/shoot", "localhost:5000/shoot:latest"),
+            ("localhost:5000/shoot:v1", "localhost:5000/shoot:v1"),
+            ("tools/shoot@sha256:0a1b", "tools/shoot@sha256:0a1b"),
+        ] {
+            assert_eq!(pull_reference(image), pulled);
+        }
+    }
+
     fn summary(name: &str, labels: &[(&str, &str)]) -> ContainerSummary {
         ContainerSummary {
             names: Some(vec![format!("/{}", name)]),
@@ -1805,6 +2121,116 @@ mod tests {
             ),
             ..Default::default()
         }
+    }
+
+    /// Why an engine is refused, going by what decides it in its answers to
+    /// `/info` and `/version`; empty when it is not
+    fn refusal(cgroup_driver: &str, security: &[&str], components: &[&str]) -> String {
+        let info = serde_json::from_value(serde_json::json!({
+            "CgroupDriver": cgroup_driver,
+            "SecurityOptions": security,
+        }))
+        .unwrap();
+        let components: Vec<_> = components
+            .iter()
+            .map(|name| serde_json::json!({"Name": name, "Version": "1"}))
+            .collect();
+        let version =
+            serde_json::from_value(serde_json::json!({ "Components": components })).unwrap();
+        DockerManager::ensure_supported(&info, &version)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+
+    const DOCKER: &[&str] = &["Engine", "containerd", "runc", "docker-init"];
+    const DOCKER_SECURITY: &[&str] = &[
+        "name=apparmor,profile=default",
+        "name=seccomp,profile=builtin",
+        "name=cgroupns",
+    ];
+
+    #[test]
+    fn a_rootful_docker_is_only_refused_for_the_systemd_driver() {
+        let systemd = refusal("systemd", DOCKER_SECURITY, DOCKER);
+        assert!(systemd.contains("'systemd' cgroup driver"));
+        assert!(systemd.contains("/etc/docker/daemon.json"));
+        assert!(systemd.contains("native.cgroupdriver=cgroupfs"));
+
+        assert_eq!(refusal("cgroupfs", DOCKER_SECURITY, DOCKER), "");
+        // An engine that told nothing about itself
+        assert!(DockerManager::ensure_supported(&Default::default(), &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn rootless_docker_is_refused_with_any_cgroup_driver() {
+        let security = [
+            "name=seccomp,profile=builtin",
+            "name=rootless",
+            "name=cgroupns",
+        ];
+        let components = [DOCKER, &["rootlesskit", "slirp4netns"]].concat();
+        for driver in ["systemd", "none"] {
+            let refusal = refusal(driver, &security, &components);
+            assert!(refusal.contains("rootless mode"), "{}", refusal);
+            assert!(refusal.contains("DOCKER_HOST"));
+            assert!(!refusal.contains("daemon.json"));
+        }
+    }
+
+    #[test]
+    fn docker_from_the_snap_is_refused_with_any_cgroup_driver() {
+        let refusal = |root: &str, driver: &str| {
+            let info = serde_json::from_value(serde_json::json!({
+                "DockerRootDir": root,
+                "CgroupDriver": driver,
+                "SecurityOptions": DOCKER_SECURITY,
+            }))
+            .unwrap();
+            DockerManager::ensure_supported(&info, &Default::default())
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        for driver in ["systemd", "cgroupfs"] {
+            let refusal = refusal("/var/snap/docker/common/var-lib-docker", driver);
+            assert!(refusal.contains("installed as a snap"), "{}", refusal);
+            assert!(refusal.contains("snap disable docker"));
+            // Neither the system daemon's file nor its socket, which is the snap's
+            assert!(!refusal.contains("daemon.json"));
+            assert!(!refusal.contains("DOCKER_HOST"));
+        }
+        for root in ["/var/lib/docker", "/data/var/snap/docker", "/var/snapshots"] {
+            assert_eq!(refusal(root, "cgroupfs"), "");
+            assert!(refusal(root, "systemd").contains("/etc/docker/daemon.json"));
+        }
+    }
+
+    #[test]
+    fn podman_is_refused_as_podman_rootless_or_not() {
+        let rootful = ["name=apparmor", "name=seccomp,profile=default"];
+        let rootless = [&rootful[..], &["name=rootless"]].concat();
+        for security in [&rootful[..], &rootless] {
+            for driver in ["systemd", "cgroupfs"] {
+                let refusal = refusal(
+                    driver,
+                    security,
+                    &["Podman Engine", "Conmon", "OCI Runtime (crun)"],
+                );
+                assert!(refusal.contains("Podman"), "{}", refusal);
+                assert!(refusal.contains("DOCKER_HOST"));
+                assert!(!refusal.contains("daemon.json"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_port_something_listens_on_is_taken() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(taken_port(&[PortMapping::loopback(port, 6443)]), Some(port));
+        // Port 0 lets the system pick a free one
+        assert_eq!(taken_port(&[PortMapping::new(0, 6443)]), None);
     }
 
     #[test]
@@ -2110,6 +2536,12 @@ mod tests {
         assert!(msg.contains("lsof -nP -iTCP:6451 -sTCP:LISTEN"));
         // No setting is known, so none is suggested
         assert!(!msg.contains("infrastructure"), "{}", msg);
+
+        let before_docker = PortBindError {
+            docker_error: String::new(),
+            ..bind_error(Some(6451), false)
+        };
+        assert!(!before_docker.to_string().contains("Docker error"));
     }
 
     #[test]

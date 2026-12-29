@@ -7,7 +7,11 @@ Step 5 and interactive shells also use
 
 ## 1. Set up Docker
 
-On **Linux**, Docker has to use the `cgroupfs` cgroup driver:
+On **Linux**, install [Docker Engine](https://docs.docker.com/engine/install/)
+from Docker's repository or your distribution's package. Docker from the snap
+store does not work: its confinement keeps the cluster's pods from starting.
+
+Docker has to use the `cgroupfs` cgroup driver:
 
 ```bash
 docker info | grep -i 'cgroup driver'
@@ -41,7 +45,6 @@ graphical session it also adds k3dev to the application launcher.
 
 Other ways:
 
-- `cargo binstall k3dev`, with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall)
 - a binary from the [releases page](https://github.com/daylioti/k3dev/releases).
   The `-musl` builds are static and have the terminal UI and CLI only; the
   others also contain the [desktop app](DESKTOP.md#which-binaries-include-it)
@@ -103,8 +106,8 @@ Your system has to know the new host name. Open the terminal UI with `k3dev`
 and press `H`: it asks for your password and adds the cluster's ingress hosts to
 `/etc/hosts`. Then open `http://hello.myapp.local`.
 
-To add them yourself instead, `k3dev update-hosts` prints the lines that are
-missing.
+`k3dev update-hosts` does the same from the command line. Run it without
+`sudo`: it asks for your password itself.
 
 ## Next
 

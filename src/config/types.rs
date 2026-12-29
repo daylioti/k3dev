@@ -206,6 +206,12 @@ impl HookEvent {
             HookEvent::OnSnapshotCreated => "on_snapshot_created",
         }
     }
+
+    /// Whether a failing hook fails the start. A snapshot only speeds up later
+    /// starts, and by the time one is taken the cluster is already running.
+    pub fn fails_start(&self) -> bool {
+        !matches!(self, HookEvent::OnSnapshotCreated)
+    }
 }
 
 /// A single hook command to execute

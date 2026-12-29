@@ -293,6 +293,7 @@ impl App {
             Some(d) => d,
             None => return,
         };
+        self.volume_stats_stale = false;
         let cached_k8s = self.k8s_client.clone();
         let message_tx = self.message_tx.clone();
         let config = Arc::clone(&self.cluster_config);
@@ -463,23 +464,23 @@ impl App {
             Some(d) => d,
             None => return,
         };
+        self.image_arch_check_pending = true;
         let message_tx = self.message_tx.clone();
+        let container_name = self.cluster_config.container_name.clone();
         let cgroup_root = self.cluster_config.cgroup_root();
         let timeout = self.refresh_config.docker_stats_timeout;
 
         tokio::spawn(async move {
-            let result = tokio::time::timeout(timeout, async {
-                Ok::<_, anyhow::Error>(docker.get_pod_image_architectures(&cgroup_root).await)
-            })
+            let result = tokio::time::timeout(
+                timeout,
+                docker.get_pod_image_architectures(&container_name, &cgroup_root),
+            )
             .await;
 
-            if let Ok(Ok(arch_data)) = result {
-                if !arch_data.is_empty() {
-                    let _ = message_tx
-                        .send(AppMessage::ImageArchUpdated(arch_data))
-                        .await;
-                }
-            }
+            // Sent whatever came of it: no other check starts until it arrives
+            let _ = message_tx
+                .send(AppMessage::ImageArchUpdated(result.unwrap_or_default()))
+                .await;
         });
     }
 

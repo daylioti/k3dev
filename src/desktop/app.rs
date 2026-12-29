@@ -483,14 +483,20 @@ impl Workspace {
             &loaded.config.infrastructure.cluster_name,
         );
         // Remember the config like the TUI does, so either frontend's cluster
-        // switcher can reopen this cluster later.
-        if let Some(path) = &loaded.path {
-            config_registry::record(
-                &loaded.cluster.cluster_name,
-                path,
-                &loaded.cluster.domain,
-                loaded.cluster.api_port,
-            );
+        // switcher can reopen this cluster later. Off the UI thread: it waits
+        // for the disk.
+        if let Some(path) = loaded.path.clone() {
+            let cluster = Arc::clone(&loaded.cluster);
+            self.rt.spawn_blocking(move || {
+                if let Err(e) = config_registry::record(
+                    &cluster.cluster_name,
+                    &path,
+                    &cluster.domain,
+                    cluster.api_port,
+                ) {
+                    tracing::warn!("{:#}", e);
+                }
+            });
         }
         self.config_path = loaded.path;
         self.cluster = loaded.cluster;
@@ -549,7 +555,8 @@ impl Workspace {
         }
     }
 
-    /// Switch the window to another cluster's config file.
+    /// Switch the window to another cluster's config file. One that cannot be
+    /// loaded leaves the window on the cluster it shows.
     pub fn switch_config(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.switcher = None;
         if self.op.is_some() {
@@ -564,6 +571,18 @@ impl Workspace {
             cx,
             async move { backend::load_config(Some(&path)) },
             |this, loaded, cx| {
+                let loaded = match loaded {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        tracing::warn!("Cluster switch rejected: {:#}", e);
+                        this.notify_user(
+                            format!("Cannot switch cluster: {:#}", e),
+                            OutputType::Error,
+                            cx,
+                        );
+                        return;
+                    }
+                };
                 this.generation += 1;
                 this.reset_cluster_state();
                 let name = loaded.cluster.cluster_name.clone();
@@ -625,6 +644,10 @@ impl Workspace {
             return;
         }
         self.run_bg(cx, async { config_registry::all() }, |this, all, cx| {
+            let all = all.unwrap_or_else(|e| {
+                this.notify_user(format!("{:#}", e), OutputType::Error, cx);
+                Default::default()
+            });
             let mut entries: Vec<_> = all.into_iter().collect();
             entries.sort_by_key(|a| std::cmp::Reverse(a.1.last_used));
             this.switcher = Some(entries);
@@ -1306,14 +1329,12 @@ impl Workspace {
                     Ok(Ok(HostsOutcome::Written(n) | HostsOutcome::WrittenPrivileged(n))) => {
                         OutputLine::success(format!("Updated /etc/hosts ({} entries)", n))
                     }
-                    Ok(Ok(HostsOutcome::ReadOnly(entries))) => {
+                    Ok(Ok(HostsOutcome::ReadOnly(advice))) => {
                         let _ = tx
-                            .send(OutputLine::warning(
-                                "/etc/hosts is read-only — add these lines in your system config:",
-                            ))
+                            .send(OutputLine::warning("/etc/hosts is read-only"))
                             .await;
-                        for entry in entries {
-                            let _ = tx.send(OutputLine::info(format!("  {}", entry))).await;
+                        for line in advice {
+                            let _ = tx.send(OutputLine::info(line)).await;
                         }
                         return OpOutcome::Done;
                     }
@@ -1428,6 +1449,9 @@ impl Workspace {
             OpOutcome::Cancelled => (format!("{} cancelled", title), OutputType::Warning),
             OpOutcome::TimedOut => (format!("{} timed out", title), OutputType::Error),
         };
+        if kind == OutputType::Error {
+            tracing::error!("{}", line);
+        }
         self.push_output(vec![OutputLine {
             content: line.clone(),
             output_type: kind,

@@ -30,7 +30,7 @@ A TUI and desktop app for managing local K3s clusters in Docker — one binary.
 ## Requirements
 
 - Linux or macOS (Docker Desktop)
-- Docker (running; Linux needs the `cgroupfs` cgroup driver)
+- Docker (running; Linux needs the `cgroupfs` cgroup driver, and Docker's snap does not work)
 - kubectl (only required for interactive `exec` and `logs --follow`)
 - HTTPS certificates are generated automatically (built-in CA). When a cluster starts and the system doesn't trust the CA yet, k3dev asks for sudo to install it.
 
@@ -66,14 +66,6 @@ curl -fsSL https://raw.githubusercontent.com/daylioti/k3dev/main/install.sh | ba
 
 This automatically detects your architecture and installs to `~/.local/bin`.
 In a graphical session it also adds k3dev to the application launcher.
-
-### cargo binstall
-
-If you have [cargo-binstall](https://github.com/cargo-bins/cargo-binstall):
-
-```bash
-cargo binstall k3dev
-```
 
 ### Manual Download
 
