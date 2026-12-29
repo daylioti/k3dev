@@ -13,8 +13,12 @@ use crate::ui::components::{
     ActivePortForward, ContainerPullInfo, DetailTab, OutputLine, PodStat, PodState,
 };
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use super::{App, AppMode};
+
+/// Pause after an image architecture check that did not answer for every pod
+const IMAGE_ARCH_RETRY: Duration = Duration::from_secs(10);
 
 /// Async message types for communication between tasks and the app
 pub enum AppMessage {
@@ -257,9 +261,11 @@ impl App {
                 // Auto-trigger preflight checks on stopped screen
                 if !is_running && !self.preflight_auto_triggered {
                     self.preflight_auto_triggered = true;
-                    self.run_preflight_check();
-                    // Reset mode back to Normal since run_preflight_check sets Diagnostics mode
-                    self.mode = AppMode::Normal;
+                    self.spawn_preflight_check();
+                    // The stopped screen has no panel for a shell to type into
+                    if self.mode == AppMode::Shell {
+                        self.mode = AppMode::Normal;
+                    }
                 }
                 // Reset auto-trigger when cluster starts (so it re-triggers next time it stops)
                 if is_running {
@@ -551,8 +557,7 @@ impl App {
                 }
             }
             AppMessage::ImageArchUpdated(arch_data) => {
-                self.image_arch_cache.extend(arch_data);
-                self.image_arch_check_pending = false;
+                self.image_arch_checked(arch_data);
                 self.merge_and_update_pod_stats();
             }
             AppMessage::NeedsSudoHostsWrite { content, count } => {
@@ -651,12 +656,10 @@ impl App {
                 );
                 self.pod_detail_panel
                     .set_capture_complete(path, bytes, packets);
-                self.cancel_token = None;
             }
             AppMessage::CaptureFailed(err) => {
                 tracing::error!(target: "capture", "Capture failed: {}", err);
                 self.pod_detail_panel.set_capture_failed(err);
-                self.cancel_token = None;
             }
         }
     }
@@ -677,6 +680,33 @@ impl App {
             .get(&key)
             .map(|arch| arch != Self::host_image_arch())
             .unwrap_or(false)
+    }
+
+    /// Whether the image architecture of some running pod is not known
+    fn image_arch_missing(&self) -> bool {
+        self.running_pods_cache.iter().any(|s| {
+            let key = format!("{}/{}", s.namespace, s.name);
+            !self.image_arch_cache.contains_key(&key)
+        })
+    }
+
+    fn image_arch_check_due(&self) -> bool {
+        !self.image_arch_check_pending
+            && self
+                .image_arch_retry_at
+                .is_none_or(|at| Instant::now() >= at)
+            && self.image_arch_missing()
+    }
+
+    /// Take the outcome of an image architecture check, empty when it failed
+    fn image_arch_checked(&mut self, arch_data: HashMap<String, String>) {
+        self.image_arch_cache.extend(arch_data);
+        self.image_arch_check_pending = false;
+        // What this check left open, the next one may too: without a pause
+        // each would start another.
+        self.image_arch_retry_at = self
+            .image_arch_missing()
+            .then(|| Instant::now() + IMAGE_ARCH_RETRY);
     }
 
     /// Merge running pods (from cgroups) with pending pods (from K8s API)
@@ -794,15 +824,8 @@ impl App {
         });
 
         // Check if any running pods need architecture info (avoid duplicate checks)
-        if !self.image_arch_check_pending {
-            let has_uncached = self.running_pods_cache.iter().any(|s| {
-                let key = format!("{}/{}", s.namespace, s.name);
-                !self.image_arch_cache.contains_key(&key)
-            });
-            if has_uncached {
-                self.image_arch_check_pending = true;
-                self.spawn_image_arch_check();
-            }
+        if self.image_arch_check_due() {
+            self.spawn_image_arch_check();
         }
 
         self.pod_stats.set_pods(pod_stats);
@@ -843,13 +866,120 @@ mod tests {
         }
     }
 
+    /// An app of a cluster of its own, once it has recorded its config: that
+    /// must not go on while another test works on the list
+    async fn open_app(cluster: &str) -> App {
+        let state = crate::cluster::ClusterConfig::state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        let config = state.join(format!("{cluster}.yml"));
+        std::fs::write(
+            &config,
+            format!("infrastructure:\n  cluster_name: {cluster}\nlogging:\n  enabled: false\n"),
+        )
+        .unwrap();
+        let app = App::new(config.to_str()).await.unwrap();
+        while !crate::cluster::config_registry::all()
+            .unwrap()
+            .contains_key(cluster)
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        app
+    }
+
+    /// Nothing is awaited after the message, so the checks it starts never run
+    /// on this single-threaded runtime
     #[tokio::test]
-    async fn pending_pod_is_kept_when_a_running_pod_in_another_namespace_shares_its_name() {
+    async fn the_output_of_a_command_that_stopped_the_cluster_stays_open() {
+        let _guard = crate::tty::test_guard().await;
+        let mut app = open_app("popup-test").await;
+        crate::tty::detach();
+
+        app.cluster_status = ClusterStatus::Running;
+        app.mode = AppMode::OutputPopup;
+        app.handle_message(AppMessage::ClusterStatusUpdate(ClusterStatus::NotCreated));
+        assert!(app.preflight_auto_triggered);
+        assert_eq!(app.mode, AppMode::OutputPopup);
+    }
+
+    #[test]
+    fn opening_records_the_config_even_if_the_app_quits_at_once() {
+        let state = crate::cluster::ClusterConfig::state_dir();
+        std::fs::create_dir_all(&state).unwrap();
+        let config = state.join("record-test.yml");
+        std::fs::write(
+            &config,
+            "infrastructure:\n  cluster_name: record-test\nlogging:\n  enabled: false\n",
+        )
+        .unwrap();
+        let list = state.join("configs.json");
+        let runtime = || tokio::runtime::Runtime::new().unwrap();
+        let guard = runtime().block_on(crate::tty::test_guard());
+
+        // A list that cannot be used is reported, and left as it is
+        std::fs::write(&list, "not json").unwrap();
+        let warning = runtime().block_on(async {
+            let mut app = App::new(config.to_str()).await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(10), app.message_rx.recv())
+                .await
+                .expect("no warning")
+        });
+        let Some(AppMessage::OutputLine(line)) = warning else {
+            panic!("not an output line");
+        };
+        assert!(line.content.contains(&list.display().to_string()));
+        assert_eq!(std::fs::read_to_string(&list).unwrap(), "not json");
+
+        // The runtime ends right after the app is made, as when the user quits
+        std::fs::remove_file(&list).unwrap();
+        runtime().block_on(async { drop(App::new(config.to_str()).await.unwrap()) });
+        crate::tty::detach();
+        drop(guard);
+        let recorded = crate::cluster::config_registry::all().unwrap();
+        assert!(recorded.contains_key("record-test"));
+    }
+
+    #[tokio::test]
+    async fn an_image_arch_check_without_an_answer_is_repeated_after_a_pause() {
+        let _guard = crate::tty::test_guard().await;
         let config =
-            std::env::temp_dir().join(format!("k3dev-merge-test-{}.yml", std::process::id()));
-        std::fs::write(&config, "infrastructure:\n  cluster_name: merge-test\n").unwrap();
+            std::env::temp_dir().join(format!("k3dev-arch-test-{}.yml", std::process::id()));
+        std::fs::write(&config, "infrastructure:\n  cluster_name: arch-test\n").unwrap();
         let mut app = App::new(config.to_str()).await.unwrap();
         let _ = std::fs::remove_file(&config);
+        crate::tty::detach();
+
+        app.running_pods_cache = vec![ContainerStats {
+            name: "api".into(),
+            namespace: "staging".into(),
+            ..Default::default()
+        }];
+        assert!(app.image_arch_check_due());
+
+        app.image_arch_check_pending = true;
+        assert!(!app.image_arch_check_due(), "one check at a time");
+        app.handle_message(AppMessage::ImageArchUpdated(HashMap::new()));
+        assert!(!app.image_arch_check_pending);
+        assert!(!app.image_arch_check_due(), "not at once");
+        app.image_arch_retry_at = Some(Instant::now());
+        assert!(app.image_arch_check_due());
+
+        app.handle_message(AppMessage::ImageArchUpdated(HashMap::from([(
+            "staging/api".to_string(),
+            "arm64".to_string(),
+        )])));
+        assert!(!app.image_arch_check_due(), "every pod is known");
+        // A new pod does not wait
+        app.running_pods_cache[0].name = "web".into();
+        assert!(app.image_arch_check_due());
+    }
+
+    #[tokio::test]
+    async fn pending_pod_is_kept_when_a_running_pod_in_another_namespace_shares_its_name() {
+        // `App::new` takes over the process-wide terminal, which would pull it
+        // from under a tty test running at the same time.
+        let _guard = crate::tty::test_guard().await;
+        let mut app = open_app("merge-test").await;
         // Keep the merge from asking Docker for image architectures
         app.image_arch_check_pending = true;
 
@@ -860,6 +990,7 @@ mod tests {
         }];
         app.pending_pods_cache = vec![pending("prod", "api"), pending("staging", "api")];
         app.merge_and_update_pod_stats();
+        crate::tty::detach();
 
         let shown: Vec<(&str, &str, bool)> = app
             .pod_stats

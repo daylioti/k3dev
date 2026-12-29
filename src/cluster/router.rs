@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 use super::config::{ClusterConfig, NODEPORT_HTTP, NODEPORT_HTTPS};
 use super::docker::{name_port_settings, ContainerRunConfig, DockerManager, PortMapping};
+use super::platform::PlatformInfo;
 use crate::ui::components::OutputLine;
 
 /// Name of the shared front-router container
@@ -25,6 +26,11 @@ const ENTRYPOINT_HTTPS: u16 = 443;
 ///
 /// Each cluster contributes one file in a watched dynamic-config directory, so
 /// clusters can start and stop independently without restarting the router.
+///
+/// The files are kept in k3dev's state directory and copied into the router's
+/// own filesystem. A bind mount would not do: Traefik re-reads the directory
+/// only on file events, and where Docker runs in a VM the mount is a network
+/// filesystem that may carry none, or not be shared with the VM at all.
 pub struct RouterManager {
     image: String,
 }
@@ -34,7 +40,7 @@ impl RouterManager {
         Self { image }
     }
 
-    /// Host directory bind-mounted into the router as its dynamic config dir
+    /// Host directory with the config files the router is meant to have
     fn dynamic_dir() -> PathBuf {
         ClusterConfig::state_dir().join("router").join("dynamic")
     }
@@ -80,7 +86,11 @@ impl RouterManager {
             .await
             .with_context(|| format!("Failed to write router config {}", path.display()))?;
 
-        self.ensure_container(docker, config, output_tx).await?;
+        if self.ensure_container(docker, config, output_tx).await? {
+            Self::push_all(docker).await?;
+        } else {
+            Self::push_config(docker, &config.cluster_name).await?;
+        }
 
         docker
             .connect_network(&config.network_name, ROUTER_CONTAINER)
@@ -89,25 +99,117 @@ impl RouterManager {
                 format!("Failed to attach router to network {}", config.network_name)
             })?;
 
-        let _ = output_tx
-            .send(OutputLine::success(format!(
+        // An existing router keeps the ports it was created with
+        let http = docker.published_host_port(ROUTER_CONTAINER, ENTRYPOINT_HTTP);
+        let https = docker.published_host_port(ROUTER_CONTAINER, ENTRYPOINT_HTTPS);
+        let ports = [
+            http.await.unwrap_or(config.http_port),
+            https.await.unwrap_or(config.https_port),
+        ];
+        let check = Self::check_ports(docker, config, ports, Duration::from_secs(10)).await;
+        if let Some(conflict) = check.conflict() {
+            anyhow::bail!(
+                "{}, so k3dev does not serve {} there.\n\nTo fix:\n\
+                 - Stop the other program. If no process listens on the port, look for another \
+                 Kubernetes on this machine: some publish ports with packet filter rules only\n\
+                 - Or stop every k3dev cluster, set `infrastructure.http_port` and \
+                 `infrastructure.https_port` to free ports, and start again",
+                conflict,
+                config.domain
+            );
+        }
+        let line = if check.unconfirmed.is_empty() {
+            OutputLine::success(format!(
                 "Router serving {} on ports {}/{}",
-                config.domain, config.http_port, config.https_port
-            )))
-            .await;
+                config.domain, ports[0], ports[1]
+            ))
+        } else {
+            OutputLine::warning(format!(
+                "The router is up, but requests from this machine to {} could not be confirmed \
+                 to reach it",
+                join_ports(&check.unconfirmed)
+            ))
+        };
+        let _ = output_tx.send(line).await;
 
         Ok(())
     }
 
-    /// Create the router container, or start it if it exists but is stopped
+    /// Copy a cluster's config file into the running router
+    async fn push_config(docker: &DockerManager, cluster: &str) -> Result<()> {
+        let path = Self::config_path(cluster);
+        let content = match fs::read_to_string(&path).await {
+            Ok(content) => content,
+            // Released by another k3dev process in the meantime
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("Failed to read router config {}", path.display()))
+            }
+        };
+        docker
+            .exec_in_container(
+                ROUTER_CONTAINER,
+                &[
+                    "/bin/sh",
+                    "-c",
+                    PUSH_SCRIPT,
+                    "sh",
+                    &path_in_container(cluster),
+                    content.trim_end(),
+                ],
+            )
+            .await
+            .with_context(|| format!("Failed to pass the router its config for {}", cluster))?;
+        Ok(())
+    }
+
+    /// Give a router that has just come up the config of every cluster, and
+    /// drop what it kept of clusters released while it was down
+    async fn push_all(docker: &DockerManager) -> Result<()> {
+        let list = format!("mkdir -p {0} && ls {0}", DYNAMIC_DIR_IN_CONTAINER);
+        let present = docker
+            .exec_in_container(ROUTER_CONTAINER, &["/bin/sh", "-c", &list])
+            .await
+            .context("Failed to list the router's config")?;
+        // Read after the listing: a cluster another process has just added to
+        // the router is among them, since its file here is written first
+        let configured = Self::configured_clusters().await;
+
+        for cluster in present
+            .lines()
+            .filter_map(|f| f.trim().strip_suffix(".yml"))
+        {
+            if !configured.iter().any(|c| c == cluster) {
+                Self::drop_config(docker, cluster).await?;
+            }
+        }
+        for cluster in &configured {
+            Self::push_config(docker, cluster).await?;
+        }
+        Ok(())
+    }
+
+    /// Delete a cluster's config file inside the running router
+    async fn drop_config(docker: &DockerManager, cluster: &str) -> Result<()> {
+        docker
+            .exec_in_container(ROUTER_CONTAINER, &["rm", "-f", &path_in_container(cluster)])
+            .await
+            .with_context(|| format!("Failed to remove {} from the router", cluster))?;
+        Ok(())
+    }
+
+    /// Create the router container, or start it if it exists but is stopped.
+    /// Returns whether this call brought it up.
     async fn ensure_container(
         &self,
         docker: &DockerManager,
         config: &ClusterConfig,
         output_tx: &mpsc::Sender<OutputLine>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if docker.container_exists(ROUTER_CONTAINER).await {
-            if !docker.container_running(ROUTER_CONTAINER).await {
+            let stopped = !docker.container_running(ROUTER_CONTAINER).await;
+            if stopped {
                 let _ = output_tx
                     .send(OutputLine::info("Starting shared router..."))
                     .await;
@@ -120,7 +222,7 @@ impl RouterManager {
             // created it. A later cluster asking for different ones is not
             // served on them — say so instead of failing silently.
             Self::warn_on_port_mismatch(docker, config, output_tx).await;
-            return Ok(());
+            return Ok(stopped);
         }
 
         if !docker.image_exists(&self.image).await {
@@ -153,22 +255,13 @@ impl RouterManager {
                 PortMapping::new(config.http_port, ENTRYPOINT_HTTP),
                 PortMapping::new(config.https_port, ENTRYPOINT_HTTPS),
             ],
-            volumes: vec![(
-                Self::dynamic_dir().to_string_lossy().to_string(),
-                DYNAMIC_DIR_IN_CONTAINER.to_string(),
-                String::new(),
-            )],
+            volumes: Vec::new(),
             env: Vec::new(),
             network: Some(config.network_name.clone()),
             cgroupns_host: false,
             pid_host: false,
-            entrypoint: None,
-            command: Some(vec![
-                format!("--providers.file.directory={}", DYNAMIC_DIR_IN_CONTAINER),
-                "--providers.file.watch=true".to_string(),
-                format!("--entrypoints.web.address=:{}", ENTRYPOINT_HTTP),
-                format!("--entrypoints.websecure.address=:{}", ENTRYPOINT_HTTPS),
-            ]),
+            entrypoint: Some(String::new()),
+            command: Some(router_command()),
             security_opt: Vec::new(),
             labels,
             auto_remove: false,
@@ -199,7 +292,7 @@ impl RouterManager {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Wait for a router that another k3dev process is creating to come up.
@@ -230,10 +323,7 @@ impl RouterManager {
             if let Some(actual) = actual {
                 if actual != wanted {
                     let _ = output_tx
-                        .send(OutputLine::warning(format!(
-                            "Router already listens on {} port {}, not {} —                              recreate it (stop every cluster) to change {} ports",
-                            scheme, actual, wanted, scheme
-                        )))
+                        .send(OutputLine::warning(port_mismatch(scheme, actual, wanted)))
                         .await;
                 }
             }
@@ -289,6 +379,14 @@ impl RouterManager {
 
     /// Remove a cluster's dynamic config and detach the router from its network
     async fn forget_cluster(&self, docker: &DockerManager, cluster: &str, network: &str) {
+        // A stopped router catches up when it is started again. In a running
+        // one first: with the directory bind-mounted, as in a router created
+        // before it was copied, only a deletion inside raises an event.
+        if docker.container_running(ROUTER_CONTAINER).await {
+            if let Err(e) = Self::drop_config(docker, cluster).await {
+                tracing::warn!("{:#}", e);
+            }
+        }
         let path = Self::config_path(cluster);
         if let Err(e) = fs::remove_file(&path).await {
             if e.kind() != std::io::ErrorKind::NotFound {
@@ -319,7 +417,7 @@ impl RouterManager {
             }
             Err(e) => {
                 let _ = output_tx
-                    .send(OutputLine::error(format!(
+                    .send(OutputLine::warning(format!(
                         "Failed to remove router container: {}",
                         e
                     )))
@@ -350,6 +448,124 @@ impl RouterManager {
         }
         false
     }
+
+    /// Find out whether requests from this machine to the router's HTTP and
+    /// HTTPS host ports end at the router.
+    ///
+    /// Publishing a port proves nothing: another program can redirect it with
+    /// packet filter rules, without a socket that Docker's bind would collide
+    /// with. So this asks for the marker route of the cluster's config, the way
+    /// a browser here would connect. A missing marker is only held against
+    /// another program once the router itself, asked from inside its container,
+    /// has it: until then the router may still be starting, or run without the
+    /// route. Waits up to `patience` for a clear answer.
+    pub async fn check_ports(
+        docker: &DockerManager,
+        config: &ClusterConfig,
+        ports: [u16; 2],
+        patience: Duration,
+    ) -> PortCheck {
+        let unconfirmed = || PortCheck {
+            unconfirmed: ports.to_vec(),
+            ..Default::default()
+        };
+        // Every request has to be a new connection: packet filter rules are
+        // only consulted for those. A proxy would answer in the router's place.
+        // The certificate is Traefik's self-signed one; the marker is what
+        // identifies the router, and the request carries nothing secret.
+        let client = match reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::warn!("No HTTP client to check the router with: {}", e);
+                return unconfirmed();
+            }
+        };
+
+        let cluster = &config.cluster_name;
+        let deadline = tokio::time::Instant::now() + patience;
+        let mut interval = Duration::from_millis(50);
+        let mut router_ready = false;
+        loop {
+            let (http, https) = tokio::join!(
+                ask_port(&client, "http", ports[0], cluster),
+                ask_port(&client, "https", ports[1], cluster),
+            );
+            let answers = [(ports[0], http), (ports[1], https)];
+            if answers.iter().all(|(_, a)| *a == Answer::Router) {
+                return PortCheck::default();
+            }
+            // Before and after the answers, so that a config reload in between
+            // does not pass for another program
+            let was_ready = router_ready;
+            router_ready = Self::has_marker_route(docker, cluster).await;
+            let conclusive = was_ready && router_ready;
+            if conclusive && answers.iter().any(|(_, a)| *a == Answer::Other) {
+                return PortCheck::judge(&answers);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return if conclusive {
+                    PortCheck::judge(&answers)
+                } else {
+                    unconfirmed()
+                };
+            }
+            tokio::time::sleep(interval).await;
+            interval = (interval * 2).min(Duration::from_millis(500));
+        }
+    }
+
+    /// Whether the router answers for a cluster when asked inside its container
+    async fn has_marker_route(docker: &DockerManager, cluster: &str) -> bool {
+        // BusyBox wget keeps the headers of an error status to itself
+        let request = format!(
+            "printf 'GET / HTTP/1.0\\r\\nHost: {}\\r\\n\\r\\n' | nc 127.0.0.1 {}",
+            marker_host(cluster),
+            ENTRYPOINT_HTTP
+        );
+        let command = ["sh", "-c", &request];
+        let ask = docker.exec_in_container(ROUTER_CONTAINER, &command);
+        match tokio::time::timeout(Duration::from_secs(2), ask).await {
+            Ok(Ok(response)) => response.to_lowercase().contains(MARKER_HEADER),
+            _ => false,
+        }
+    }
+}
+
+/// Writes `$2` to the file `$1`, unless it is there already: emptying the file
+/// first would take the cluster's routes down for a moment. The `touch` still
+/// raises an event, for a router created with the directory bind-mounted.
+const PUSH_SCRIPT: &str = r#"mkdir -p "${1%/*}" &&
+if [ "$(cat "$1" 2>/dev/null)" = "$2" ]; then touch "$1"; else printf '%s\n' "$2" > "$1"; fi"#;
+
+fn path_in_container(cluster: &str) -> String {
+    format!("{}/{}.yml", DYNAMIC_DIR_IN_CONTAINER, cluster)
+}
+
+/// Traefik gives up on the file provider if the directory does not exist.
+///
+/// The router starts without any config and gets it right after, and Traefik
+/// holds a config change back for its throttle duration when one was applied
+/// just before; by default that is long enough to notice on every new router.
+fn router_command() -> Vec<String> {
+    vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        format!(
+            "mkdir -p {dir} && exec traefik --providers.file.directory={dir} \
+             --providers.file.watch=true --providers.providersThrottleDuration=100ms \
+             --entrypoints.web.address=:{ENTRYPOINT_HTTP} \
+             --entrypoints.websecure.address=:{ENTRYPOINT_HTTPS}",
+            dir = DYNAMIC_DIR_IN_CONTAINER,
+        ),
+    ]
 }
 
 /// Escape a domain for use inside a Go regexp — only dots matter for hostnames
@@ -379,6 +595,27 @@ http:
       entryPoints:
         - web
       service: {name}
+    # Lets k3dev recognize this router's answers
+    {name}-marker:
+      rule: 'Host(`{marker_host}`)'
+      entryPoints:
+        - web
+      middlewares:
+        - {name}-marker
+      service: noop@internal
+    {name}-marker-tls:
+      rule: 'Host(`{marker_host}`)'
+      entryPoints:
+        - websecure
+      middlewares:
+        - {name}-marker
+      service: noop@internal
+      tls: {{}}
+  middlewares:
+    {name}-marker:
+      headers:
+        customResponseHeaders:
+          {marker_header}: '{name}'
   services:
     {name}:
       loadBalancer:
@@ -403,9 +640,105 @@ tcp:
         domain = domain,
         pattern = pattern,
         backend = backend,
+        marker_host = marker_host(name),
+        marker_header = MARKER_HEADER,
         http_port = NODEPORT_HTTP,
         https_port = NODEPORT_HTTPS,
     )
+}
+
+fn port_mismatch(scheme: &str, actual: u16, wanted: u16) -> String {
+    format!(
+        "Router already listens on {} port {}, not {} — recreate it (stop every cluster) to \
+         change {} ports",
+        scheme, actual, wanted, scheme
+    )
+}
+
+/// Response header that only the router sends, on its marker routes. Carries the
+/// name of the cluster whose config the route is from.
+const MARKER_HEADER: &str = "x-k3dev-router";
+
+/// Host name of a cluster's marker route; `.invalid` never belongs to anyone
+fn marker_host(cluster_name: &str) -> String {
+    format!("{}.k3dev-router.invalid", cluster_name)
+}
+
+/// What a request for the marker route got
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Answer {
+    Router,
+    /// A response without the marker
+    Other,
+    Nothing,
+}
+
+impl Answer {
+    fn classify(marker: Option<&str>, cluster: &str) -> Self {
+        if marker == Some(cluster) {
+            Answer::Router
+        } else {
+            Answer::Other
+        }
+    }
+}
+
+/// Request a cluster's marker route on a host port
+async fn ask_port(client: &reqwest::Client, scheme: &str, port: u16, cluster: &str) -> Answer {
+    let host = PlatformInfo::docker_remote_host().unwrap_or("127.0.0.1");
+    let request = client
+        .get(format!("{}://{}:{}/", scheme, host, port))
+        .header(reqwest::header::HOST, marker_host(cluster));
+    match request.send().await {
+        Ok(response) => {
+            let marker = response.headers().get(MARKER_HEADER);
+            Answer::classify(marker.and_then(|value| value.to_str().ok()), cluster)
+        }
+        Err(e) => {
+            tracing::debug!("No answer on router port {}: {}", port, e);
+            Answer::Nothing
+        }
+    }
+}
+
+/// The router's host ports on which requests did not end at the router
+#[derive(Debug, Default, PartialEq)]
+pub struct PortCheck {
+    /// Something else answers
+    taken: Vec<u16>,
+    /// No usable answer, or the router itself does not have the marker route
+    unconfirmed: Vec<u16>,
+}
+
+impl PortCheck {
+    /// Sort the answers of a router that is known to have the marker route
+    fn judge(answers: &[(u16, Answer)]) -> Self {
+        let mut check = Self::default();
+        for (port, answer) in answers {
+            match answer {
+                Answer::Router => {}
+                Answer::Other => check.taken.push(*port),
+                Answer::Nothing => check.unconfirmed.push(*port),
+            }
+        }
+        check
+    }
+
+    /// Say which ports something else answers on, if any
+    pub fn conflict(&self) -> Option<String> {
+        (!self.taken.is_empty()).then(|| {
+            format!(
+                "another program, not {}, answers on {}",
+                ROUTER_CONTAINER,
+                join_ports(&self.taken)
+            )
+        })
+    }
+}
+
+fn join_ports(ports: &[u16]) -> String {
+    let ports: Vec<String> = ports.iter().map(|port| format!("port {}", port)).collect();
+    ports.join(" and ")
 }
 
 /// Docker's 409: the container name is already taken
@@ -449,6 +782,38 @@ mod tests {
     }
 
     #[test]
+    fn pushing_a_config_creates_keeps_and_replaces_the_file() {
+        let dir = std::env::temp_dir().join(format!("k3dev-router-push-{}", std::process::id()));
+        let file = dir.join("dynamic").join("alpha.yml");
+        let push = |content: &str| {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", PUSH_SCRIPT, "sh"])
+                .arg(&file)
+                .arg(content)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::read_to_string(&file).unwrap()
+        };
+
+        let yaml = dynamic_config_yaml(&alpha());
+        assert_eq!(push(yaml.trim_end()), yaml);
+        assert_eq!(push(yaml.trim_end()), yaml);
+        assert_eq!(push("other"), "other\n");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_port_mismatch_warning_is_one_plain_sentence() {
+        assert_eq!(
+            port_mismatch("HTTP", 80, 8080),
+            "Router already listens on HTTP port 80, not 8080 — recreate it (stop every \
+             cluster) to change HTTP ports"
+        );
+    }
+
+    #[test]
     fn dynamic_config_escapes_domain_dots_in_regexes() {
         let yaml = dynamic_config_yaml(&alpha());
 
@@ -464,5 +829,51 @@ mod tests {
         assert!(yaml.contains("address: 'alpha-server:443'"));
         // HTTPS must stay end-to-end so the cluster's own Traefik terminates TLS
         assert!(yaml.contains("passthrough: true"));
+    }
+
+    #[test]
+    fn dynamic_config_marks_answers_on_both_entrypoints() {
+        let yaml: serde_yml::Value = serde_yml::from_str(&dynamic_config_yaml(&alpha())).unwrap();
+        let http = &yaml["http"];
+
+        for (router, entrypoint) in [("alpha-marker", "web"), ("alpha-marker-tls", "websecure")] {
+            let router = &http["routers"][router];
+            assert_eq!(router["rule"], "Host(`alpha.k3dev-router.invalid`)");
+            assert_eq!(router["entryPoints"][0], entrypoint);
+            assert_eq!(router["middlewares"][0], "alpha-marker");
+        }
+        let headers = &http["middlewares"]["alpha-marker"]["headers"]["customResponseHeaders"];
+        assert_eq!(headers[MARKER_HEADER], "alpha");
+    }
+
+    #[test]
+    fn only_the_marker_of_this_cluster_is_the_routers_answer() {
+        assert_eq!(Answer::classify(Some("alpha"), "alpha"), Answer::Router);
+        // Another Traefik's 404 looks like the router's own, but for the marker
+        assert_eq!(Answer::classify(None, "alpha"), Answer::Other);
+        assert_eq!(Answer::classify(Some("beta"), "alpha"), Answer::Other);
+    }
+
+    #[test]
+    fn a_conflict_names_the_ports_that_something_else_answers_on() {
+        let judge = |http, https| PortCheck::judge(&[(80, http), (443, https)]);
+
+        assert_eq!(judge(Answer::Router, Answer::Router), PortCheck::default());
+        assert_eq!(
+            judge(Answer::Other, Answer::Other).conflict().as_deref(),
+            Some("another program, not k3dev-router, answers on port 80 and port 443")
+        );
+        assert_eq!(
+            judge(Answer::Router, Answer::Other).conflict().as_deref(),
+            Some("another program, not k3dev-router, answers on port 443")
+        );
+    }
+
+    /// A firewall or a port forward that is not up yet is no other program
+    #[test]
+    fn a_silent_port_is_not_a_conflict() {
+        let check = PortCheck::judge(&[(80, Answer::Router), (443, Answer::Nothing)]);
+        assert_eq!(check.conflict(), None);
+        assert_eq!(check.unconfirmed, [443]);
     }
 }

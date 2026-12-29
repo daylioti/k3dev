@@ -6,9 +6,9 @@ use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
 use kube::api::{Api, DynamicObject, ListParams, Patch, PatchParams, PostParams};
-use kube::config::{KubeConfigOptions, Kubeconfig};
+use kube::config::Kubeconfig;
 use kube::discovery::ApiResource;
-use kube::{Client, Config};
+use kube::Client;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -71,51 +71,19 @@ impl KubeOps {
         self
     }
 
-    /// Build a client config, honoring the bound context when one is set and
-    /// falling back to ambient inference otherwise.
-    async fn build_config(&self) -> Result<Config> {
-        let context = self.context.as_deref().filter(|s| !s.is_empty());
-        let kubeconfig_path = self.kubeconfig.as_deref().filter(|s| !s.is_empty());
-
-        if context.is_none() && kubeconfig_path.is_none() {
-            return Ok(Config::infer().await?);
-        }
-
-        let path = match kubeconfig_path {
-            Some(p) => crate::config::expand_home(std::path::Path::new(p))?,
-            None => dirs::home_dir()
-                .ok_or_else(|| anyhow!("Cannot find home directory"))?
-                .join(".kube")
-                .join("config"),
-        };
-
-        let kubeconfig = Kubeconfig::read_from(&path)?;
-        let options = KubeConfigOptions {
-            context: context.map(String::from),
-            ..Default::default()
-        };
-        Ok(Config::from_custom_kubeconfig(kubeconfig, &options).await?)
-    }
-
     /// Get or create the kube client
     async fn client(&mut self) -> Result<&Client> {
         if self.client.is_none() {
-            let config = self.build_config().await?;
+            let config = crate::k8s::cluster_client_config(
+                self.kubeconfig.as_deref(),
+                self.context.as_deref(),
+            )
+            .await?;
             let client = Client::try_from(config)?;
             self.client = Some(client);
         }
         // Safety: client is guaranteed to be Some after the above initialization
         Ok(self.client.as_ref().expect("client was just initialized"))
-    }
-
-    /// Try to get client, returns None if cluster not accessible
-    async fn try_client(&mut self) -> Option<&Client> {
-        if self.client.is_none() {
-            let config = self.build_config().await.ok()?;
-            let client = Client::try_from(config).ok()?;
-            self.client = Some(client);
-        }
-        self.client.as_ref()
     }
 
     // ==================== Deployment Operations ====================
@@ -187,14 +155,11 @@ impl KubeOps {
 
     // ==================== Service Operations ====================
 
-    /// Check if a service exists
-    pub async fn service_exists(&mut self, name: &str, namespace: &str) -> bool {
-        if let Some(client) = self.try_client().await {
-            let services: Api<Service> = Api::namespaced(client.clone(), namespace);
-            services.get(name).await.is_ok()
-        } else {
-            false
-        }
+    /// Check if a service exists. An error means the cluster could not tell.
+    pub async fn service_exists(&mut self, name: &str, namespace: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let services: Api<Service> = Api::namespaced(client.clone(), namespace);
+        Ok(services.get_opt(name).await?.is_some())
     }
 
     // ==================== Namespace Operations ====================
@@ -406,7 +371,7 @@ impl KubeOps {
                 }
                 Ok(result)
             }
-            Err(_) => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -456,7 +421,9 @@ impl KubeOps {
                 }
                 Ok(result)
             }
-            Err(_) => Ok(Vec::new()), // CRD might not exist
+            // The CRD is not installed
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -832,6 +799,7 @@ pub struct IngressRouteInfo {
 #[cfg(test)]
 mod kubeconfig_tests {
     use super::*;
+    use crate::cluster::ClusterConfig;
     use kube::config::Kubeconfig;
 
     /// k3s emits everything under the name `default`
@@ -880,7 +848,7 @@ current-context: default
 
     #[tokio::test]
     async fn merge_keeps_unrelated_contexts_and_refreshes_stale_own_entry() {
-        let dir = std::env::temp_dir().join("k3dev-kubeconfig-merge-test");
+        let dir = ClusterConfig::state_dir().join("kubeconfig-merge-test");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("config");
         tokio::fs::write(
@@ -925,7 +893,7 @@ current-context: work
     /// empty would write this cluster back over every context the user has.
     #[tokio::test]
     async fn merge_refuses_to_clobber_a_kubeconfig_it_cannot_parse() {
-        let dir = std::env::temp_dir().join("k3dev-kubeconfig-broken-test");
+        let dir = ClusterConfig::state_dir().join("kubeconfig-broken-test");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("config");
         let broken = "clusters: [oops\n";
@@ -947,7 +915,7 @@ current-context: work
     /// produce this cluster's entries.
     #[tokio::test]
     async fn merge_into_an_empty_file_writes_this_cluster() {
-        let dir = std::env::temp_dir().join("k3dev-kubeconfig-empty-test");
+        let dir = ClusterConfig::state_dir().join("kubeconfig-empty-test");
         tokio::fs::create_dir_all(&dir).await.unwrap();
         let path = dir.join("config");
         tokio::fs::write(&path, "").await.unwrap();

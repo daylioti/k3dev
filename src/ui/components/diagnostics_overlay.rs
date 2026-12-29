@@ -76,6 +76,9 @@ impl DiagnosticsOverlay {
                 current_cat = r.category;
             }
             lines += 1; // test line
+            if let DiagnosticStatus::Failed(reason) = &r.status {
+                lines += reason.lines().skip(1).count();
+            }
         }
         lines
     }
@@ -117,12 +120,18 @@ impl DiagnosticsOverlay {
                 ));
             }
 
-            // Failure reason inline
+            // Failure reason: its first line inline, the rest below the test
+            let mut reason_rest = Vec::new();
             if let DiagnosticStatus::Failed(reason) = &result.status {
+                let mut reason_lines = reason.lines();
                 spans.push(Span::styled(
-                    format!(" - {}", reason),
+                    format!(" - {}", reason_lines.next().unwrap_or_default()),
                     self.styles.error_text,
                 ));
+                reason_rest.extend(
+                    reason_lines
+                        .map(|l| Line::styled(format!("      {}", l), self.styles.error_text)),
+                );
             }
 
             // Skip reason inline
@@ -134,6 +143,7 @@ impl DiagnosticsOverlay {
             }
 
             lines.push(Line::from(spans));
+            lines.append(&mut reason_rest);
         }
 
         lines
@@ -313,4 +323,30 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cluster::diagnostics::DiagnosticResult;
+
+    #[test]
+    fn every_line_of_a_failure_reason_is_shown() {
+        let mut overlay = DiagnosticsOverlay::new();
+        overlay.update(DiagnosticsReport {
+            results: vec![DiagnosticResult {
+                id: "docker",
+                category: "Docker",
+                name: "Docker daemon healthy".to_string(),
+                status: DiagnosticStatus::Failed("broken\n\nTo fix: x".to_string()),
+                duration: None,
+            }],
+            finished: true,
+        });
+
+        let lines: Vec<String> = overlay.build_lines().iter().map(Line::to_string).collect();
+        assert!(lines.iter().any(|l| l.ends_with(" - broken")));
+        assert!(lines.iter().any(|l| l.trim() == "To fix: x"));
+        assert_eq!(overlay.count_lines(), lines.len());
+    }
 }

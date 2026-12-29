@@ -27,7 +27,7 @@ use bollard::Docker;
 use crate::cluster::{ClusterConfig, ClusterStatus, ContainerPullProgress, ContainerStats};
 use crate::config::{
     command_name_path, CommandGroup, Config, ConfigLoader, ConfigValidator, InfoBlock,
-    RefreshConfig, RefreshScheduler, RefreshTask, VisibleCheck,
+    InfrastructureConfig, RefreshConfig, RefreshScheduler, RefreshTask, VisibleCheck,
 };
 use crate::k8s::PendingPodInfo;
 use crate::k8s::{K8sClient, ShellSessionHandle};
@@ -53,6 +53,8 @@ pub struct BenchPodsTiming {
     pub pods_ms: f64,
     pub running: usize,
     pub pending: usize,
+    /// Whether both pod lists arrived; the times mean nothing otherwise.
+    pub complete: bool,
 }
 
 /// Per-block runtime state for scheduling info block refreshes.
@@ -177,11 +179,15 @@ pub struct App {
 
     /// Cache of volume/PVC entries (all volumes, filtered per pod when needed)
     volume_entries_cache: Vec<crate::k8s::PvcInfo>,
+    /// Whether a refresh of them was skipped because nothing showed them
+    volume_stats_stale: bool,
 
     /// Cache of pod image architectures (pod_key → architecture)
     image_arch_cache: HashMap<String, String>,
     /// Whether an image arch check is currently in flight
     image_arch_check_pending: bool,
+    /// Not before this is the next one started, when the last left pods open
+    image_arch_retry_at: Option<Instant>,
 
     // Interactive shell session
     shell_session: Option<ShellSessionHandle>,
@@ -202,6 +208,9 @@ pub struct App {
 
     // Cancellation
     cancel_token: Option<CancellationToken>,
+    // The last capture: it has a token of its own because it goes on while
+    // other operations come and go
+    capture_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)>,
 
     // Traffic stream feeding the service map, while the map is open
     service_map_cancel: Option<CancellationToken>,
@@ -259,12 +268,22 @@ pub struct App {
 }
 
 impl App {
+    /// The app can start the cluster at any time, so opening it reserves the
+    /// cluster's index
     pub async fn new(config_path: Option<&str>) -> Result<Self> {
-        let loader = ConfigLoader::new(config_path);
-        let (config, config_file_path) = loader
-            .load_with_path()
-            .map(|(c, p)| (c, Some(p)))
-            .unwrap_or_default();
+        Self::build(config_path, ClusterConfig::registered).await
+    }
+
+    /// An app that only measures, and leaves the cluster registry alone
+    pub async fn for_bench(config_path: Option<&str>) -> Result<Self> {
+        Self::build(config_path, ClusterConfig::try_from).await
+    }
+
+    async fn build(
+        config_path: Option<&str>,
+        to_cluster: fn(InfrastructureConfig) -> Result<ClusterConfig>,
+    ) -> Result<Self> {
+        let (config, config_file_path) = ConfigLoader::new(config_path).load_with_path()?;
 
         let validation_result = ConfigValidator::new(&config).validate();
         let validation_warnings: Vec<String> = validation_result
@@ -284,7 +303,7 @@ impl App {
             Some(config.cluster.context.clone())
         };
         let cluster_config = Arc::new(
-            ClusterConfig::from(config.infrastructure.clone())
+            to_cluster(config.infrastructure.clone())?
                 .with_hooks(config.hooks.clone())
                 .with_k8s_config(kubeconfig.clone(), context.clone()),
         );
@@ -389,14 +408,24 @@ impl App {
         action_bar.set_config_path(config_file_path.clone());
 
         // Remember which config file defines this cluster, so the switcher can
-        // reopen it later from any working directory.
-        if let Some(path) = &config_file_path {
-            crate::cluster::config_registry::record(
-                &cluster_config.cluster_name,
-                path,
-                &cluster_config.domain,
-                cluster_config.api_port,
-            );
+        // reopen it later from any working directory. In the background: it waits
+        // for the disk, and the first frame must not. On the blocking pool,
+        // since the runtime lets a call running there end before it shuts down,
+        // so quitting at once doesn't lose the entry.
+        if let Some(path) = config_file_path {
+            let tx = message_tx.clone();
+            let cluster = Arc::clone(&cluster_config);
+            tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::cluster::config_registry::record(
+                    &cluster.cluster_name,
+                    &path,
+                    &cluster.domain,
+                    cluster.api_port,
+                ) {
+                    let warning = crate::ui::components::OutputLine::warning(format!("{:#}", e));
+                    let _ = tx.blocking_send(AppMessage::OutputLine(warning));
+                }
+            });
         }
 
         Ok(Self {
@@ -436,8 +465,10 @@ impl App {
             docker_client: crate::cluster::PlatformInfo::connect_docker().ok(),
             docker_manager: None,
             volume_entries_cache: Vec::new(),
+            volume_stats_stale: false,
             image_arch_cache: HashMap::new(),
             image_arch_check_pending: false,
+            image_arch_retry_at: None,
             shell_session: None,
             tty_input: None,
             shell_area_size: (0, 0),
@@ -446,6 +477,7 @@ impl App {
             message_rx,
             switch_to: None,
             cancel_token: None,
+            capture_task: None,
             service_map_cancel: None,
             service_map_generation: 0,
             scheduler,
@@ -661,7 +693,8 @@ impl App {
 
             // Handle pending interactive sudo (needs terminal access)
             if let Some((content, count)) = self.pending_sudo_hosts_content.take() {
-                self.run_interactive_sudo_hosts_update(terminal, &content, count);
+                self.run_interactive_sudo_hosts_update(terminal, &content, count)
+                    .await;
                 activity = true;
             }
 
@@ -695,7 +728,14 @@ impl App {
                         }
                     }
                     RefreshTask::VolumeRefresh => {
-                        self.spawn_volume_stats_check();
+                        // Takes execs in the k3s container, and only the
+                        // Volumes tab shows the result
+                        self.volume_stats_stale = true;
+                        if self.pod_detail_panel.is_open()
+                            && self.pod_detail_panel.active_tab() == DetailTab::Volumes
+                        {
+                            self.spawn_volume_stats_check();
+                        }
                     }
                 }
             }
@@ -771,6 +811,7 @@ impl App {
                                 pods_ms: 0.0,
                                 running: 0,
                                 pending: 0,
+                                complete: false,
                             };
                         }
                     }
@@ -815,12 +856,13 @@ impl App {
             pods_ms: (total_ms - status_ms).max(0.0),
             running,
             pending,
+            complete: got_pod_stats && got_pending,
         }
     }
 
     /// Run sudo interactively by temporarily exiting TUI raw mode.
     /// This allows native sudo auth (password prompt, TouchID on macOS, etc.)
-    fn run_interactive_sudo_hosts_update(
+    async fn run_interactive_sudo_hosts_update(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
         content: &str,
@@ -842,14 +884,6 @@ impl App {
             std::path::PathBuf::from("/etc/hosts")
         };
 
-        // Write content to temp file
-        let temp_path = std::env::temp_dir().join("k3dev-hosts");
-        if std::fs::write(&temp_path, content).is_err() {
-            self.output
-                .add_error("Failed to write temporary hosts file");
-            return;
-        }
-
         // Exit raw mode so sudo can interact with the terminal
         let _ = crossterm::terminal::disable_raw_mode();
         let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
@@ -859,33 +893,37 @@ impl App {
         let _ = writeln!(stdout, "\nUpdating /etc/hosts ({} entries)...\n", count);
         let _ = stdout.flush();
 
-        // Run sudo cp interactively (allows TouchID, password prompt, etc.)
-        let hosts_str = hosts_path.to_string_lossy();
-        let temp_str = temp_path.to_string_lossy();
-
         let success = if cfg!(windows) {
-            // On Windows, try direct copy
-            std::process::Command::new("cmd")
-                .args(["/C", "copy", &temp_str, &hosts_str])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+            // There is no sudo on Windows, try it directly
+            std::fs::write(&hosts_path, content).is_ok()
         } else {
-            let cp_ok = std::process::Command::new("sudo")
-                .args(["cp", &temp_str, &hosts_str])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
+            let written = match crate::cli::write_hosts_with_sudo(content).await {
+                Ok(()) => true,
+                Err(e) => {
+                    let _ = writeln!(stdout, "{:#}", e);
+                    false
+                }
+            };
 
-            // On Linux, restore SELinux label if copy succeeded
+            // On Linux, restore the SELinux label if the write succeeded and the
+            // label is wrong. A dry run needs no root and names what it would
+            // relabel; it is silent without SELinux, and there is nothing to
+            // run where its tools aren't installed.
             #[cfg(target_os = "linux")]
-            if cp_ok {
+            if written
+                && std::process::Command::new("restorecon")
+                    .arg("-nv")
+                    .arg(&hosts_path)
+                    .output()
+                    .is_ok_and(|dry_run| !dry_run.stdout.is_empty())
+            {
                 let _ = std::process::Command::new("sudo")
-                    .args(["restorecon", &hosts_str])
+                    .arg("restorecon")
+                    .arg(&hosts_path)
                     .status();
             }
 
-            cp_ok
+            written
         };
 
         if success {
@@ -899,9 +937,6 @@ impl App {
         // Wait for user to press Enter before returning to TUI
         let mut buf = String::new();
         let _ = std::io::stdin().read_line(&mut buf);
-
-        // Cleanup temp file
-        let _ = std::fs::remove_file(&temp_path);
 
         // Re-enter raw mode and alternate screen
         let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen);

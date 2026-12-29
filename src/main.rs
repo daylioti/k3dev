@@ -294,20 +294,24 @@ fn main() -> Result<()> {
 
     // Picking the cluster and confirming its global copy read the terminal,
     // so they happen before anything runs
+    let mut global_copy = None;
     if let Some(CliCommand::Start { cluster }) = &cli.command {
-        if let Some(path) = cli::prepare_start(cli.config.as_deref(), cluster.as_deref())? {
-            cli.config = Some(path);
+        let (path, copy) = cli::prepare_start(cli.config.as_deref(), cluster.as_deref())?;
+        if path.is_some() {
+            cli.config = path;
         }
+        global_copy = copy;
     }
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(run(cli))
+    runtime.block_on(run(cli, global_copy))
 }
 
-/// Run a headless subcommand, or the TUI when none was given.
-async fn run(cli: Cli) -> Result<()> {
+/// Run a headless subcommand, or the TUI when none was given. `global_copy` is
+/// what a start is to save of its config.
+async fn run(cli: Cli, global_copy: Option<cli::GlobalCopy>) -> Result<()> {
     // If a subcommand was given, run headlessly (no TUI)
     if let Some(cmd) = &cli.command {
         let config_path = cli.config.as_deref();
@@ -389,7 +393,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             _ => {
                 if let Some(action) = cmd.as_cluster_action() {
-                    cli::run_cli_action(action, config_path).await?
+                    cli::run_cli_action(action, config_path, global_copy).await?
                 } else {
                     0
                 }
@@ -434,18 +438,22 @@ async fn run(cli: Cli) -> Result<()> {
 /// Run the docker CLI against the daemon the clusters run on.
 ///
 /// Docker Desktop's host socket hides the pod containers cri-dockerd creates,
-/// so on macOS the CLI goes through a shared relay to the VM's raw socket.
-/// Elsewhere, and for a TCP or remote endpoint, the CLI already talks to that
-/// daemon directly and gets the args unchanged.
+/// so with the daemon in a VM the CLI goes through a shared relay to the VM's
+/// raw socket. Otherwise, and for a TCP or remote endpoint, the CLI already
+/// talks to that daemon directly and gets the args unchanged.
 async fn run_docker_passthrough(args: &[String], config_path: Option<&str>) -> Result<i32> {
+    // Loaded even when nothing below reads it: a config that cannot be used
+    // stops every command alike
+    let config = config::ConfigLoader::new(config_path).load()?;
+
     let mut command = std::process::Command::new("docker");
     command.args(args);
+    if let Some(host) = cluster::PlatformInfo::docker_cli_host()? {
+        command.env("DOCKER_HOST", host);
+    }
 
-    #[cfg(target_os = "macos")]
-    if cluster::docker_relay::needed() {
-        let loader = config::ConfigLoader::new(config_path);
-        let config = loader.load().unwrap_or_default();
-        let cluster_config = cluster::ClusterConfig::from(config.infrastructure);
+    if cluster::docker_relay::needed().await {
+        let cluster_config = cluster::ClusterConfig::try_from(config.infrastructure)?;
 
         let docker = cluster::DockerManager::from_default_socket()?;
         if !docker
@@ -456,12 +464,14 @@ async fn run_docker_passthrough(args: &[String], config_path: Option<&str>) -> R
             return Ok(1);
         }
 
-        let relay_port =
-            cluster::docker_relay::ensure(&docker, &cluster_config.k3s_image()).await?;
+        let relay_port = cluster::docker_relay::ensure(
+            &docker,
+            cluster::docker_relay::RELAY_CONTAINER,
+            &cluster_config.k3s_image(),
+        )
+        .await?;
         command.env("DOCKER_HOST", format!("tcp://127.0.0.1:{}", relay_port));
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = config_path;
 
     let status = command
         .status()
@@ -484,7 +494,9 @@ async fn run_app(
 
     loop {
         let mut app = App::new(path.as_deref()).await?;
-        match app.run(terminal).await? {
+        let outcome = app.run(terminal).await;
+        app.finish_capture().await;
+        match outcome? {
             RunOutcome::Quit => return Ok(()),
             RunOutcome::Switch(next) => path = Some(next.to_string_lossy().into_owned()),
         }

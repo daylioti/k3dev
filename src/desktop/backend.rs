@@ -22,7 +22,7 @@ use crate::app::AppMessage;
 use crate::cluster::diagnostics::{run_all_diagnostics, run_preflight_checks};
 use crate::cluster::{
     ClusterConfig, ClusterManager, ClusterStatus, ContainerStats, DockerManager, HostsUpdateResult,
-    IngressEntry, IngressHealthChecker, IngressHealthStatus, IngressManager,
+    IngressEntry, IngressHealthChecker, IngressHealthStatus, IngressManager, ASKING_FOR_ROOT,
 };
 use crate::commands::check_visible;
 use crate::config::{Config, ConfigLoader, ExecConfig, ExecutionTarget, VisibleCheck};
@@ -39,30 +39,23 @@ pub struct LoadedConfig {
 
 /// Load the config (explicit path, else the loader's search order) and build
 /// the runtime cluster settings from it.
-pub fn load_config(path: Option<&Path>) -> LoadedConfig {
+pub fn load_config(path: Option<&Path>) -> Result<LoadedConfig> {
     let path_str = path.map(|p| p.to_string_lossy().into_owned());
-    let loader = ConfigLoader::new(path_str.as_deref());
-    let (config, path) = loader
-        .load_with_path()
-        .map(|(c, p)| (c, Some(p)))
-        .unwrap_or_else(|e| {
-            tracing::warn!("Falling back to default config: {:#}", e);
-            Default::default()
-        });
+    let (config, path) = ConfigLoader::new(path_str.as_deref()).load_with_path()?;
 
     let kubeconfig = Some(config.cluster.kubeconfig.clone()).filter(|s| !s.is_empty());
     let context = Some(config.cluster.context.clone()).filter(|s| !s.is_empty());
     let cluster = Arc::new(
-        ClusterConfig::from(config.infrastructure.clone())
+        ClusterConfig::registered(config.infrastructure.clone())?
             .with_hooks(config.hooks.clone())
             .with_k8s_config(kubeconfig, context),
     );
 
-    LoadedConfig {
+    Ok(LoadedConfig {
         config,
         cluster,
         path,
-    }
+    })
 }
 
 /// A Docker client for the daemon the cluster runs on, kept for the window's
@@ -555,15 +548,17 @@ pub async fn cluster_action(
         }?;
 
         if matches!(action, ClusterAction::Destroy { .. }) {
-            let mut ingress = IngressManager::for_cluster(&config);
-            let note = match ingress.update_hosts(Some(tx.clone())).await {
+            let ingress = IngressManager::for_cluster(&config);
+            let note = match ingress.remove_hosts(Some(tx.clone())).await {
                 Ok(HostsUpdateResult::NeedsSudo { .. }) => Some(
                     "/etc/hosts still lists this cluster — use “Update /etc/hosts” to drop its entries",
                 ),
-                Ok(HostsUpdateResult::ReadOnly { .. }) => Some(
-                    "/etc/hosts is read-only — drop this cluster's entries in your system config",
-                ),
-                Ok(_) => None,
+                Ok(result) => {
+                    for line in result.report() {
+                        let _ = tx.send(line).await;
+                    }
+                    None
+                }
                 Err(e) => {
                     let _ = tx
                         .send(OutputLine::info(format!("Skipped /etc/hosts update: {}", e)))
@@ -804,6 +799,7 @@ pub enum HostsOutcome {
     Written(usize),
     /// Written through the platform's elevation prompt
     WrittenPrivileged(usize),
+    /// What to do by hand, line by line
     ReadOnly(Vec<String>),
 }
 
@@ -815,11 +811,12 @@ pub async fn update_hosts(
     tx: mpsc::Sender<OutputLine>,
 ) -> Result<HostsOutcome> {
     let mut manager = IngressManager::for_cluster(&config);
-    match manager.update_hosts(Some(tx)).await? {
-        HostsUpdateResult::NoUpdateNeeded => Ok(HostsOutcome::UpToDate),
+    match manager.update_hosts(Some(tx.clone())).await? {
+        HostsUpdateResult::NoUpdateNeeded { .. } => Ok(HostsOutcome::UpToDate),
         HostsUpdateResult::WrittenDirectly { count } => Ok(HostsOutcome::Written(count)),
-        HostsUpdateResult::ReadOnly { entries } => Ok(HostsOutcome::ReadOnly(entries)),
-        HostsUpdateResult::NeedsSudo { content, count } => {
+        HostsUpdateResult::ReadOnly { advice } => Ok(HostsOutcome::ReadOnly(advice)),
+        HostsUpdateResult::NeedsSudo { content, count, .. } => {
+            let _ = tx.send(OutputLine::info(ASKING_FOR_ROOT)).await;
             write_hosts_privileged(&content).await?;
             Ok(HostsOutcome::WrittenPrivileged(count))
         }

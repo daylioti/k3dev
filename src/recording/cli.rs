@@ -138,7 +138,7 @@ pub async fn run(cmd: &RecordCommand, json: bool, config_path: Option<&str>) -> 
 }
 
 async fn execute(cmd: &RecordCommand, json: bool, config_path: Option<&str>) -> Result<i32> {
-    let (_, config) = crate::cli::load_cluster_config(config_path);
+    let (_, config) = crate::cli::load_cluster_config(config_path)?;
     let cluster = config.cluster_name.as_str();
     match cmd {
         RecordCommand::Start(args) => {

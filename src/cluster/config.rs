@@ -93,8 +93,12 @@ fn parse_port_mapping(s: &str) -> Option<(u16, u16)> {
     }
 }
 
-impl From<InfrastructureConfig> for ClusterConfig {
-    fn from(infra: InfrastructureConfig) -> Self {
+/// Reads the cluster registry but records nothing in it; whatever may bring the
+/// cluster up uses [`ClusterConfig::registered`].
+impl TryFrom<InfrastructureConfig> for ClusterConfig {
+    type Error = anyhow::Error;
+
+    fn try_from(infra: InfrastructureConfig) -> anyhow::Result<Self> {
         let additional_ports: Vec<(u16, u16)> = infra
             .additional_ports
             .iter()
@@ -103,15 +107,12 @@ impl From<InfrastructureConfig> for ClusterConfig {
 
         let container_name = infra.container_name();
         let network_name = infra.network_name();
-        // A pinned index is recorded in the registry as well, so the allocator
-        // cannot later hand the same one to another cluster — two clusters on
-        // one index share their pod, service and DNS CIDRs.
         let cluster_index = match infra.cluster_index {
-            Some(index) => super::registry::reserve_index(&infra.cluster_name, index),
-            None => super::registry::resolve_index(&infra.cluster_name),
+            Some(index) => index.min(super::registry::MAX_INDEX),
+            None => super::registry::lookup_index(&infra.cluster_name)?,
         };
 
-        Self {
+        Ok(Self {
             kubeconfig: None,
             context: Some(infra.cluster_name.clone()),
             cluster_name: infra.cluster_name,
@@ -131,7 +132,7 @@ impl From<InfrastructureConfig> for ClusterConfig {
             speedup: infra.speedup,
             limits: infra.limits,
             hooks: HooksConfig::default(),
-        }
+        })
     }
 }
 
@@ -174,6 +175,19 @@ impl Default for ClusterConfig {
 }
 
 impl ClusterConfig {
+    /// The config of a cluster that may be brought up with it: its index is
+    /// recorded in the registry, so that no other cluster is given the same one.
+    pub fn registered(mut infra: InfrastructureConfig) -> anyhow::Result<Self> {
+        // A pinned index is recorded in the registry as well, so the allocator
+        // cannot later hand the same one to another cluster — two clusters on
+        // one index share their pod, service and DNS CIDRs.
+        infra.cluster_index = Some(match infra.cluster_index {
+            Some(index) => super::registry::reserve_index(&infra.cluster_name, index)?,
+            None => super::registry::resolve_index(&infra.cluster_name)?,
+        });
+        Self::try_from(infra)
+    }
+
     /// Get the k3s image name
     pub fn k3s_image(&self) -> String {
         format!("{}:{}", self.k3s_image_repo, self.k3s_version)
@@ -187,8 +201,14 @@ impl ClusterConfig {
             .join("config")
     }
 
-    /// Root of the k3dev state directory
+    /// Root of the k3dev state directory. Unit tests get one of their own per
+    /// process, so whatever they build cannot touch the developer's clusters.
     pub fn state_dir() -> PathBuf {
+        #[cfg(test)]
+        tests::remove_state_dir_at_exit();
+        if cfg!(test) {
+            return std::env::temp_dir().join(format!("k3dev-test-state-{}", std::process::id()));
+        }
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".k3dev")
@@ -222,15 +242,17 @@ impl ClusterConfig {
     /// rather than whatever the user's current-context points at — which may
     /// be a context left over from a deleted cluster whose CA no longer
     /// matches the one listening on the API port.
+    ///
+    /// The path is given even while there is no file: `kubectl` then reaches
+    /// no cluster, where without it it would reach the current one.
     pub fn host_command_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![("K3DEV_CONTEXT".to_string(), self.context_name())];
-        if let Some(path) = self.pinned_kubeconfig() {
-            env.push((
+        vec![
+            ("K3DEV_CONTEXT".to_string(), self.context_name()),
+            (
                 "KUBECONFIG".to_string(),
-                path.to_string_lossy().into_owned(),
-            ));
-        }
-        env
+                self.pinned_kubeconfig_path().to_string_lossy().into_owned(),
+            ),
+        ]
     }
 
     // === Per-cluster resource names ===
@@ -449,6 +471,22 @@ impl ClusterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests of a process share its state directory and end in any order,
+    /// and statics are never dropped: only the process's own exit comes after
+    /// the last use.
+    pub(super) fn remove_state_dir_at_exit() {
+        extern "C" {
+            fn atexit(callback: extern "C" fn()) -> i32;
+        }
+        extern "C" fn remove() {
+            let _ = std::fs::remove_dir_all(ClusterConfig::state_dir());
+        }
+        static REGISTER: std::sync::Once = std::sync::Once::new();
+        REGISTER.call_once(|| {
+            unsafe { atexit(remove) };
+        });
+    }
 
     #[test]
     fn k3s_image_uses_default_ghcr_repo() {
@@ -686,15 +724,19 @@ mod tests {
     }
 
     #[test]
-    fn host_command_env_without_a_pinned_kubeconfig_only_names_the_context() {
-        let env = named("k3dev-test-never-started", 0).host_command_env();
+    fn host_commands_never_fall_back_to_the_current_context() {
+        let config = named("k3dev-test-never-started", 0);
+        assert!(config.pinned_kubeconfig().is_none());
 
+        let env = config.host_command_env();
         assert_eq!(
-            env,
-            vec![(
+            env[0],
+            (
                 "K3DEV_CONTEXT".to_string(),
                 "k3dev-test-never-started".to_string()
-            )]
+            )
         );
+        assert_eq!(env[1].0, "KUBECONFIG");
+        assert!(env[1].1.ends_with("k3dev-test-never-started.yaml"));
     }
 }

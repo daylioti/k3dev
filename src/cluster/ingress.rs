@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -6,7 +6,9 @@ use tokio::fs;
 use tokio::sync::mpsc;
 
 use super::config::ClusterConfig;
+use super::docker::DockerManager;
 use super::kube_ops::KubeOps;
+use super::platform::PlatformInfo;
 use crate::ui::components::OutputLine;
 
 /// Get the platform-appropriate hosts file path
@@ -189,8 +191,10 @@ impl IngressHealthChecker {
             }
         }
 
-        // One client for the round: building one loads the TLS roots
+        // One client for the round: building one loads the TLS roots. A proxy
+        // could not reach the cluster.
         let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
             .danger_accept_invalid_certs(true)
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(5))
@@ -224,20 +228,143 @@ impl IngressHealthChecker {
     }
 }
 
-/// Result of an /etc/hosts update attempt
+/// What a caller about to ask for root to write /etc/hosts says
+pub const ASKING_FOR_ROOT: &str = "Requesting elevated privileges to update /etc/hosts...";
+
+/// Result of an /etc/hosts update attempt. Reporting it is up to the caller.
 pub enum HostsUpdateResult {
-    /// No update was needed (all hosts already present)
-    NoUpdateNeeded,
+    /// No update was needed (all `count` hosts already present)
+    NoUpdateNeeded { count: usize },
     /// Successfully written directly (had write permission)
     WrittenDirectly { count: usize },
-    /// Needs elevated privileges — contains the full file content to write
-    NeedsSudo { content: String, count: usize },
-    /// Hosts file is read-only (NixOS, MicroOS, etc.) — contains manual entries
-    ReadOnly { entries: Vec<String> },
+    /// Needs elevated privileges — contains the full file content to write, and
+    /// what to do by hand instead, line by line
+    NeedsSudo {
+        content: String,
+        count: usize,
+        advice: Vec<String>,
+    },
+    /// Hosts file is read-only (NixOS, MicroOS, etc.) — contains what to do by
+    /// hand, line by line
+    ReadOnly { advice: Vec<String> },
+}
+
+impl HostsUpdateResult {
+    /// The outcome, for an operation's output. `NeedsSudo` is none yet: what
+    /// comes of it depends on whether the caller can ask for root.
+    pub fn report(&self) -> Vec<OutputLine> {
+        match self {
+            Self::NoUpdateNeeded { count: 0 } => vec![OutputLine::success(
+                "No ingress hosts, and no entries of this cluster in /etc/hosts",
+            )],
+            Self::NoUpdateNeeded { .. } => vec![OutputLine::success(
+                "This cluster's /etc/hosts entries are up to date",
+            )],
+            Self::WrittenDirectly { count: 0 } => vec![OutputLine::success(
+                "Removed this cluster's /etc/hosts entries",
+            )],
+            Self::WrittenDirectly { count } => vec![OutputLine::success(format!(
+                "Updated /etc/hosts with {} entries",
+                count
+            ))],
+            Self::NeedsSudo { .. } => Vec::new(),
+            Self::ReadOnly { advice } => {
+                std::iter::once(OutputLine::warning("/etc/hosts is read-only"))
+                    .chain(advice.iter().map(OutputLine::info))
+                    .collect()
+            }
+        }
+    }
+}
+
+/// Headings of the lines to remove and to add, where the file can be edited
+const EDIT_FILE: [&str; 2] = [
+    "Remove these lines from /etc/hosts:",
+    "Add these lines at the end of /etc/hosts:",
+];
+/// The same where the system generates the file
+const EDIT_SYSTEM_CONFIG: [&str; 2] = [
+    "Remove these entries from your system config:",
+    "Add these entries to your system config:",
+];
+
+/// What to do by hand to get what `rewrite_hosts` makes of `current`, given the
+/// `entries` it returned: the lines to remove, and those to add at the end.
+///
+/// The rewrite moves this cluster's lines to the end, in order. Only the lines
+/// that are there already stay, and are not mentioned; one that has to move is
+/// in both lists.
+fn manual_advice(
+    current: &str,
+    marker: &str,
+    entries: &[String],
+    headings: [&str; 2],
+) -> Vec<String> {
+    let dropped = |line: &str| line.contains(marker) || is_legacy_marker(line);
+    let lines: Vec<&str> = current.lines().collect();
+    let end = lines
+        .iter()
+        .rposition(|line| !dropped(line))
+        .map_or(0, |last| last + 1);
+
+    let mut kept = 0;
+    let mut remove = Vec::new();
+    for (i, line) in lines.iter().enumerate().filter(|(_, l)| dropped(l)) {
+        // Of a line that is there twice, "remove it" could not say which one
+        let once = lines.iter().filter(|l| *l == line).count() == 1;
+        if i >= end && once && entries.get(kept).is_some_and(|entry| entry == line) {
+            kept += 1;
+        } else {
+            remove.push(line.trim().to_string());
+        }
+    }
+
+    let mut advice = Vec::new();
+    for (heading, lines) in headings.into_iter().zip([&remove[..], &entries[kept..]]) {
+        if !lines.is_empty() {
+            advice.push(heading.to_string());
+            advice.extend(lines.iter().map(|line| format!("  {}", line)));
+        }
+    }
+    advice
+}
+
+/// The hosts /etc/hosts should list for a cluster, from what asking it gave.
+///
+/// A lookup that failed says nothing about the cluster's ingresses, so it only
+/// counts as "none" for a cluster that is `gone`; otherwise it is an error, and
+/// the entries stay as they are.
+fn hosts_to_publish(
+    lookup: Result<Vec<String>>,
+    gone: bool,
+    cluster_name: &str,
+    under_sudo: bool,
+) -> Result<Vec<String>> {
+    match lookup {
+        Ok(hosts) => Ok(hosts),
+        Err(_) if gone => Ok(Vec::new()),
+        Err(e) => {
+            let hint = if under_sudo {
+                ". Under sudo, k3dev uses root's kubeconfig and configuration: run it without \
+                 sudo, it asks for root only to write the file"
+            } else {
+                ""
+            };
+            Err(anyhow!(
+                "/etc/hosts was left as it is, because cluster '{}' could not be asked for its \
+                 ingress hosts ({:#}){}",
+                cluster_name,
+                e,
+                hint
+            ))
+        }
+    }
 }
 
 /// Ingress manager for /etc/hosts updates
 pub struct IngressManager {
+    cluster_name: String,
+    container_name: String,
     hosts_marker: String,
     domain: Option<String>,
     /// IP address to use in /etc/hosts entries (127.0.0.1 for local, remote host IP for remote Docker)
@@ -250,11 +377,12 @@ impl IngressManager {
     /// domain and its own kubeconfig context. Two clusters would otherwise
     /// rewrite each other's /etc/hosts block every `HostsRefresh` tick.
     pub fn for_cluster(config: &ClusterConfig) -> Self {
-        use crate::cluster::platform::PlatformInfo;
         let target_ip = PlatformInfo::docker_remote_host()
             .unwrap_or("127.0.0.1")
             .to_string();
         Self {
+            cluster_name: config.cluster_name.clone(),
+            container_name: config.container_name.clone(),
             hosts_marker: config.hosts_marker(),
             domain: Some(config.domain.clone()),
             target_ip,
@@ -276,32 +404,29 @@ impl IngressManager {
         self.domain.as_ref().map(|d| format!("traefik.{}", d))
     }
 
-    /// Get all ingress hosts from the cluster
+    /// Get all ingress hosts from the cluster. Fails when any part of the
+    /// answer is missing, so that an empty list means there are none.
     pub async fn get_ingress_hosts(&mut self) -> Result<Vec<String>> {
         let mut hosts = HashSet::new();
 
         // Add Traefik dashboard host if domain is configured and Traefik is deployed
         if let Some(traefik_domain) = self.traefik_dashboard_domain() {
-            if self.is_traefik_deployed().await {
+            if self.is_traefik_deployed().await? {
                 hosts.insert(traefik_domain);
             }
         }
 
         // Get standard Ingress resources
-        if let Ok(ingresses) = self.kube_ops.list_ingresses().await {
-            for ingress in ingresses {
-                if !ingress.host.is_empty() {
-                    hosts.insert(ingress.host);
-                }
+        for ingress in self.kube_ops.list_ingresses().await? {
+            if !ingress.host.is_empty() {
+                hosts.insert(ingress.host);
             }
         }
 
         // Get Traefik IngressRoute resources
-        if let Ok(ingressroutes) = self.kube_ops.list_ingressroutes().await {
-            for ir in ingressroutes {
-                if !ir.host.is_empty() {
-                    hosts.insert(ir.host);
-                }
+        for ir in self.kube_ops.list_ingressroutes().await? {
+            if !ir.host.is_empty() {
+                hosts.insert(ir.host);
             }
         }
 
@@ -309,7 +434,7 @@ impl IngressManager {
     }
 
     /// Check if Traefik is deployed in the cluster
-    async fn is_traefik_deployed(&mut self) -> bool {
+    async fn is_traefik_deployed(&mut self) -> Result<bool> {
         self.kube_ops.service_exists("traefik", "kube-system").await
     }
 
@@ -319,7 +444,7 @@ impl IngressManager {
 
         // Add Traefik dashboard if domain is configured and Traefik is deployed
         if let Some(traefik_domain) = self.traefik_dashboard_domain() {
-            if self.is_traefik_deployed().await {
+            if self.is_traefik_deployed().await.unwrap_or(false) {
                 let entry = host_paths.entry(traefik_domain).or_default();
                 entry.insert("/dashboard/".to_string());
             }
@@ -405,14 +530,49 @@ impl IngressManager {
         Ok(ingress_hosts.difference(&etc_hosts).cloned().collect())
     }
 
+    /// Whether Docker confirms that this cluster no longer exists. Root's
+    /// Docker endpoint may be another daemon than the user's, so under sudo a
+    /// missing container proves nothing.
+    async fn cluster_is_gone(&self) -> bool {
+        if PlatformInfo::sudo_caller().is_some() {
+            return false;
+        }
+        match DockerManager::from_default_socket() {
+            Ok(docker) => docker.container_missing(&self.container_name).await,
+            Err(_) => false,
+        }
+    }
+
     /// Update /etc/hosts with ingress entries.
     /// Returns a result indicating what happened or what action is needed.
+    /// Fails, without touching the file, when the cluster exists but cannot be
+    /// asked.
     pub async fn update_hosts(
         &mut self,
         output_tx: Option<mpsc::Sender<OutputLine>>,
     ) -> Result<HostsUpdateResult> {
-        let hosts = self.get_ingress_hosts().await?;
+        let lookup = self.get_ingress_hosts().await;
+        let gone = lookup.is_err() && self.cluster_is_gone().await;
+        let under_sudo = PlatformInfo::sudo_caller().is_some();
+        let hosts = hosts_to_publish(lookup, gone, &self.cluster_name, under_sudo)?;
+        self.publish_hosts(hosts, output_tx).await
+    }
 
+    /// Drop this cluster's /etc/hosts entries, for a caller that has just
+    /// destroyed it.
+    pub async fn remove_hosts(
+        &self,
+        output_tx: Option<mpsc::Sender<OutputLine>>,
+    ) -> Result<HostsUpdateResult> {
+        self.publish_hosts(Vec::new(), output_tx).await
+    }
+
+    /// Make `hosts` this cluster's /etc/hosts entries
+    async fn publish_hosts(
+        &self,
+        hosts: Vec<String>,
+        output_tx: Option<mpsc::Sender<OutputLine>>,
+    ) -> Result<HostsUpdateResult> {
         // Read current /etc/hosts. Only a missing file counts as empty: the
         // rewrite keeps every line it read, so treating an unreadable file as
         // empty would replace it with this cluster's lines alone.
@@ -457,15 +617,7 @@ impl IngressManager {
                     let _ = tx.send(OutputLine::info(note)).await;
                 }
             }
-            if let Some(tx) = &output_tx {
-                let message = if hosts.is_empty() {
-                    "No ingress hosts found"
-                } else {
-                    "All hosts already in /etc/hosts, skipping update"
-                };
-                let _ = tx.send(OutputLine::info(message)).await;
-            }
-            return Ok(HostsUpdateResult::NoUpdateNeeded);
+            return Ok(HostsUpdateResult::NoUpdateNeeded { count: hosts.len() });
         }
 
         if hosts.is_empty() {
@@ -475,7 +627,7 @@ impl IngressManager {
             if let Some(tx) = &output_tx {
                 let _ = tx
                     .send(OutputLine::info(
-                        "No ingress hosts left, removing this cluster's /etc/hosts entries",
+                        "No ingress hosts left, so this cluster's /etc/hosts entries have to go",
                     ))
                     .await;
             }
@@ -492,21 +644,13 @@ impl IngressManager {
                     .map(|m| m.uid() == 0)
                     .unwrap_or(false);
                 if !is_root && uid == 0 && (mode & 0o200) == 0 {
-                    if let Some(tx) = &output_tx {
-                        let _ = tx
-                            .send(OutputLine::warning(
-                                "Hosts file appears read-only (NixOS/MicroOS/immutable distro)",
-                            ))
-                            .await;
-                        let _ = tx
-                            .send(OutputLine::info("Add these entries to your system config:"))
-                            .await;
-                        for entry in &new_entries {
-                            let _ = tx.send(OutputLine::info(entry)).await;
-                        }
-                    }
                     return Ok(HostsUpdateResult::ReadOnly {
-                        entries: new_entries,
+                        advice: manual_advice(
+                            &current_content,
+                            &self.hosts_marker,
+                            &new_entries,
+                            EDIT_SYSTEM_CONFIG,
+                        ),
                     });
                 }
             }
@@ -514,35 +658,36 @@ impl IngressManager {
 
         // Try to write directly first (works if run as root or have write permissions)
         if fs::write(&hosts_path, &final_content).await.is_ok() {
-            if let Some(tx) = &output_tx {
-                let message = if hosts.is_empty() {
-                    "Removed this cluster's /etc/hosts entries".to_string()
-                } else {
-                    format!("Updated /etc/hosts with {} entries", hosts.len())
-                };
-                let _ = tx.send(OutputLine::success(message)).await;
-            }
             return Ok(HostsUpdateResult::WrittenDirectly { count: hosts.len() });
         }
 
         // Needs elevated privileges — caller must handle this
-        if let Some(tx) = &output_tx {
-            let _ = tx
-                .send(OutputLine::info(
-                    "Requesting elevated privileges to update /etc/hosts...",
-                ))
-                .await;
-        }
-
         Ok(HostsUpdateResult::NeedsSudo {
             content: final_content,
             count: hosts.len(),
+            advice: manual_advice(
+                &current_content,
+                &self.hosts_marker,
+                &new_entries,
+                EDIT_FILE,
+            ),
         })
     }
 
     /// Show current ingress hosts
     pub async fn show_hosts(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<()> {
-        let hosts = self.get_ingress_hosts().await?;
+        let hosts = match self.get_ingress_hosts().await {
+            Ok(hosts) => hosts,
+            Err(e) => {
+                let _ = output_tx
+                    .send(OutputLine::info(format!(
+                        "Ingress hosts unknown, the cluster could not be asked: {:#}",
+                        e
+                    )))
+                    .await;
+                return Ok(());
+            }
+        };
 
         if hosts.is_empty() {
             let _ = output_tx
@@ -566,13 +711,163 @@ impl IngressManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{hosts_change, rewrite_hosts, HostsChange};
+    use super::{
+        hosts_change, hosts_to_publish, manual_advice, rewrite_hosts, HostsChange,
+        HostsUpdateResult, EDIT_FILE, EDIT_SYSTEM_CONFIG,
+    };
 
     const MINE: &str = "# k3dev-ingress[alpha]";
     const THEIRS: &str = "# k3dev-ingress[beta]";
 
     fn hosts(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn an_outcome_is_reported_once_and_a_pending_one_not_at_all() {
+        let report = |result: HostsUpdateResult| -> Vec<String> {
+            result.report().into_iter().map(|l| l.content).collect()
+        };
+        for count in [0, 2] {
+            assert_eq!(report(HostsUpdateResult::NoUpdateNeeded { count }).len(), 1);
+            assert_eq!(
+                report(HostsUpdateResult::WrittenDirectly { count }).len(),
+                1
+            );
+        }
+        let advice = vec!["Remove these:".to_string(), "  line".to_string()];
+        assert!(report(HostsUpdateResult::NeedsSudo {
+            content: String::new(),
+            count: 1,
+            advice: advice.clone(),
+        })
+        .is_empty());
+        assert_eq!(
+            report(HostsUpdateResult::ReadOnly { advice }),
+            ["/etc/hosts is read-only", "Remove these:", "  line"]
+        );
+    }
+
+    #[test]
+    fn advice_covers_every_changed_line() {
+        let line = |host: &str, marker: &str| format!("127.0.0.1 {} {}", host, marker);
+        let current = [
+            "127.0.0.1 localhost".to_string(),
+            line("old.dev", "# k3dev-ingress"),
+            line("other.dev", THEIRS),
+            line("gone.dev", MINE),
+            line("kept.dev", MINE),
+        ]
+        .join("\n");
+        let indented = |host: &str, marker: &str| format!("  {}", line(host, marker));
+        let remove = "Remove these entries from your system config:".to_string();
+        let add = "Add these entries to your system config:".to_string();
+
+        let entries = [line("kept.dev", MINE), line("new.dev", MINE)];
+        assert_eq!(
+            manual_advice(&current, MINE, &entries, EDIT_SYSTEM_CONFIG),
+            [
+                remove.clone(),
+                indented("old.dev", "# k3dev-ingress"),
+                indented("gone.dev", MINE),
+                add.clone(),
+                indented("new.dev", MINE),
+            ]
+        );
+        // A destroyed cluster has nothing to add
+        assert_eq!(
+            manual_advice(&line("gone.dev", MINE), MINE, &[], EDIT_SYSTEM_CONFIG),
+            [remove, indented("gone.dev", MINE)]
+        );
+        assert_eq!(
+            manual_advice(
+                "127.0.0.1 localhost",
+                MINE,
+                &entries[..1],
+                EDIT_SYSTEM_CONFIG
+            ),
+            [add, indented("kept.dev", MINE)]
+        );
+    }
+
+    /// Do to `current` what `advice` says, as a user would
+    fn follow(advice: &[String], current: &str) -> String {
+        let add_at = advice.iter().position(|line| line == EDIT_FILE[1]);
+        let (remove, add) = advice.split_at(add_at.unwrap_or(advice.len()));
+        let listed = |line: &&str| remove.iter().any(|r| r.trim() == line.trim());
+        current
+            .lines()
+            .filter(|line| !listed(line))
+            .chain(add.iter().skip(1).map(|line| line.trim()))
+            .map(|line| format!("{line}\n"))
+            .collect()
+    }
+
+    #[test]
+    fn following_the_advice_gives_the_file_k3dev_would_write() {
+        let mine = |host: &str| format!("127.0.0.1 {host} {MINE}\n");
+        let (a, b, c) = (mine("a.dev"), mine("b.dev"), mine("c.dev"));
+        let theirs = format!("127.0.0.1 a.dev {THEIRS}\n");
+        let legacy = "10.0.0.5 b.dev # k3dev-ingress\n";
+        let moved = format!("10.0.0.5 b.dev {MINE}\n");
+        for current in [
+            String::new(),
+            "127.0.0.1 localhost".to_string(),
+            format!("127.0.0.1 localhost\n{theirs}{a}{c}"),
+            format!("127.0.0.1 localhost\n{a}{c}{theirs}"),
+            format!("{a}{theirs}{b}{c}"),
+            format!("{theirs}{c}{b}{a}"),
+            format!("{theirs}{a}{a}{b}"),
+            format!("{a}{theirs}{a}{b}"),
+            format!("{legacy}{theirs}{a}{legacy}{b}"),
+            format!("{theirs}{a}{moved}{c}\n# the end\n"),
+            format!("{theirs}  {a}{b}"),
+        ] {
+            for wanted in [
+                &[][..],
+                &["b.dev"],
+                &["b.dev", "a.dev"],
+                &["c.dev", "a.dev"],
+            ] {
+                let (content, entries) = rewrite_hosts(&current, MINE, "127.0.0.1", &hosts(wanted));
+                let advice = manual_advice(&current, MINE, &entries, EDIT_FILE);
+                assert_eq!(
+                    follow(&advice, &current),
+                    content,
+                    "{wanted:?} in\n{current}\nby\n{advice:#?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_an_empty_answer() {
+        let failed = || Err(anyhow::anyhow!("connection refused"));
+
+        // The cluster answered: that is what the file should say, even if it
+        // is nothing
+        assert!(hosts_to_publish(Ok(Vec::new()), false, "alpha", false)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            hosts_to_publish(Ok(hosts(&["app.alpha.dev"])), false, "alpha", false).unwrap(),
+            hosts(&["app.alpha.dev"])
+        );
+        // It is gone, so nothing answers and its entries can go
+        assert!(hosts_to_publish(failed(), true, "alpha", false)
+            .unwrap()
+            .is_empty());
+
+        // It exists and did not answer
+        let error = hosts_to_publish(failed(), false, "alpha", false)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("alpha") && error.contains("connection refused"));
+        assert!(!error.contains("sudo"));
+        let error = hosts_to_publish(failed(), false, "alpha", true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("without sudo"), "{error}");
     }
 
     #[test]

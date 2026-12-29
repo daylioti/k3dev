@@ -13,7 +13,8 @@ use crate::ui::components::OutputLine;
 /// Executor for running hook commands
 pub struct HookExecutor {
     config: HooksConfig,
-    /// Standalone kubeconfig pinned to this cluster, if one has been written
+    /// Standalone kubeconfig pinned to this cluster, if one has been written.
+    /// Without it no hook runs, unless its configured env has a `KUBECONFIG`.
     kubeconfig: Option<PathBuf>,
     /// Kubeconfig context name for this cluster
     context: String,
@@ -87,9 +88,13 @@ impl HookExecutor {
                         .await;
                 }
                 Err(e) => {
-                    let _ = output_tx
-                        .send(OutputLine::error(format!("  {} failed: {}", hook.name, e)))
-                        .await;
+                    let message = format!("  {} failed: {}", hook.name, e);
+                    let line = if hook.continue_on_error || !event.fails_start() {
+                        OutputLine::warning(message)
+                    } else {
+                        OutputLine::error(message)
+                    };
+                    let _ = output_tx.send(line).await;
 
                     if !hook.continue_on_error {
                         return Err(anyhow!("Hook '{}' failed: {}", hook.name, e));
@@ -127,6 +132,13 @@ impl HookExecutor {
         };
 
         let env = self.hook_env(hook);
+        if !env.contains_key("KUBECONFIG") {
+            return Err(anyhow!(
+                "Not run: the kubeconfig of cluster '{}' is missing, and kubectl would use \
+                 your current context instead. `k3dev start` writes it again",
+                self.context
+            ));
+        }
 
         // Build the command (platform-aware shell)
         let mut cmd = if cfg!(windows) {
@@ -172,7 +184,7 @@ impl HookExecutor {
 
         // Spawn tasks to read stdout and stderr
         let stdout_tx = output_tx.clone();
-        let stdout_handle = tokio::spawn(async move {
+        let mut stdout_handle = tokio::spawn(async move {
             if let Some(stdout) = stdout {
                 let reader = BufReader::new(stdout);
                 let mut lines = reader.lines();
@@ -185,7 +197,7 @@ impl HookExecutor {
         });
 
         let stderr_tx = output_tx.clone();
-        let stderr_handle = tokio::spawn(async move {
+        let mut stderr_handle = tokio::spawn(async move {
             if let Some(stderr) = stderr {
                 let reader = BufReader::new(stderr);
                 let mut lines = reader.lines();
@@ -201,9 +213,22 @@ impl HookExecutor {
         let timeout_duration = Duration::from_secs(hook.timeout);
         let result = timeout(timeout_duration, child.wait()).await;
 
-        // Wait for output tasks to complete
-        let _ = stdout_handle.await;
-        let _ = stderr_handle.await;
+        if result.is_err() {
+            // Its output only ends with the process, so kill it first. What it
+            // started can live on with that output open, hence the short wait.
+            let _ = child.kill().await;
+            let _ = timeout(Duration::from_millis(200), async {
+                let _ = (&mut stdout_handle).await;
+                let _ = (&mut stderr_handle).await;
+            })
+            .await;
+            stdout_handle.abort();
+            stderr_handle.abort();
+        } else {
+            // Wait for output tasks to complete
+            let _ = stdout_handle.await;
+            let _ = stderr_handle.await;
+        }
         if let Some(pty_io) = pty_io {
             pty_io.finish().await;
         }
@@ -220,11 +245,7 @@ impl HookExecutor {
                 }
             }
             Ok(Err(e)) => Err(anyhow!("Failed to execute command: {}", e)),
-            Err(_) => {
-                // Timeout occurred - try to kill the process
-                let _ = child.kill().await;
-                Err(anyhow!("Command timed out after {} seconds", hook.timeout))
-            }
+            Err(_) => Err(anyhow!("Command timed out after {} seconds", hook.timeout)),
         }
     }
 }
@@ -285,12 +306,19 @@ mod env_tests {
         );
     }
 
-    #[test]
-    fn without_a_pinned_kubeconfig_only_the_context_is_injected() {
-        let env = executor(None).hook_env(&hook());
+    #[tokio::test]
+    async fn without_a_pinned_kubeconfig_a_hook_does_not_run() {
+        let _guard = crate::tty::test_guard().await;
+        let (tx, _rx) = mpsc::channel::<OutputLine>(32);
+        let result = executor(None).execute_hook(&hook(), tx.clone()).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("kubeconfig of cluster 'k3dev' is missing"));
 
-        assert_eq!(env.get("K3DEV_CONTEXT").map(String::as_str), Some("k3dev"));
-        assert!(!env.contains_key("KUBECONFIG"));
+        // One it names itself is as good
+        let mut h = hook();
+        h.env
+            .insert("KUBECONFIG".to_string(), "/custom/config".to_string());
+        assert!(executor(None).execute_hook(&h, tx).await.is_ok());
     }
 
     #[test]
@@ -305,6 +333,89 @@ mod env_tests {
             env.get("KUBECONFIG").map(String::as_str),
             Some("/custom/config")
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod failure_tests {
+    use super::*;
+    use crate::ui::components::OutputType;
+
+    /// Run one failing hook for `event`; the result, and how its failure was
+    /// reported.
+    async fn run_failing(event: HookEvent, continue_on_error: bool) -> (Result<()>, OutputType) {
+        // No terminal attached by another test while this one runs
+        let _guard = crate::tty::test_guard().await;
+        let hooks = vec![HookCommand {
+            name: "broken".to_string(),
+            command: "exit 3".to_string(),
+            workdir: None,
+            env: HashMap::new(),
+            continue_on_error,
+            timeout: 10,
+        }];
+        let mut config = HooksConfig::default();
+        match event {
+            HookEvent::OnClusterAvailable => config.on_cluster_available = hooks,
+            HookEvent::OnServicesDeployed => config.on_services_deployed = hooks,
+            HookEvent::OnSnapshotCreated => config.on_snapshot_created = hooks,
+        }
+        let kubeconfig = Some("/state/k3dev.yaml".into());
+        let executor = HookExecutor::new(config, kubeconfig, "k3dev".to_string());
+        let (tx, mut rx) = mpsc::channel::<OutputLine>(32);
+        let result = executor.execute_hooks(event, tx).await;
+        while let Some(line) = rx.recv().await {
+            if line.content.contains("broken failed") {
+                return (result, line.output_type);
+            }
+        }
+        panic!("the failure was not reported");
+    }
+
+    #[tokio::test]
+    async fn a_failing_hook_is_an_error() {
+        let (result, reported) = run_failing(HookEvent::OnServicesDeployed, false).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("'broken'") && message.contains("code 3"));
+        assert!(matches!(reported, OutputType::Error));
+    }
+
+    /// Also when a process the hook started outlives it with its output open
+    #[tokio::test]
+    async fn a_hook_ends_at_its_timeout() {
+        let _guard = crate::tty::test_guard().await;
+        let hook = HookCommand {
+            name: "slow".to_string(),
+            command: "echo begun; sleep 6; true".to_string(),
+            workdir: None,
+            env: HashMap::new(),
+            continue_on_error: false,
+            timeout: 1,
+        };
+        let executor = HookExecutor::new(
+            HooksConfig::default(),
+            Some("/state/k3dev.yaml".into()),
+            "k3dev".to_string(),
+        );
+        let (tx, mut rx) = mpsc::channel::<OutputLine>(32);
+        let start = std::time::Instant::now();
+        let result = executor.execute_hook(&hook, tx).await;
+        assert!(result.unwrap_err().to_string().contains("timed out"));
+        assert!(rx.recv().await.unwrap().content.contains("begun"));
+        // Nothing holds on to the output any more
+        assert!(rx.recv().await.is_none());
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(4), "took {:?}", took);
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_does_not_fail_the_start_is_a_warning() {
+        let (result, reported) = run_failing(HookEvent::OnServicesDeployed, true).await;
+        assert!(result.is_ok());
+        assert!(matches!(reported, OutputType::Warning));
+
+        let (_, reported) = run_failing(HookEvent::OnSnapshotCreated, false).await;
+        assert!(matches!(reported, OutputType::Warning));
     }
 }
 
@@ -329,7 +440,11 @@ mod terminal_tests {
             continue_on_error: false,
             timeout: 10,
         };
-        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let executor = HookExecutor::new(
+            HooksConfig::default(),
+            Some("/state/k3dev.yaml".into()),
+            "k3dev".to_string(),
+        );
         let (out_tx, mut out_rx) = mpsc::channel::<OutputLine>(32);
         let run = tokio::spawn(async move { executor.execute_hook(&hook, out_tx).await });
 
@@ -383,7 +498,11 @@ mod terminal_tests {
             continue_on_error: false,
             timeout: 10,
         };
-        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let executor = HookExecutor::new(
+            HooksConfig::default(),
+            Some("/state/k3dev.yaml".into()),
+            "k3dev".to_string(),
+        );
         let (out_tx, _out_rx) = mpsc::channel::<OutputLine>(32);
         // SAFETY: SIG_IGN installs no handler; the previous disposition is
         // restored once the hook has been spawned with SIGINT ignored
@@ -427,7 +546,11 @@ mod terminal_tests {
             continue_on_error: false,
             timeout: 10,
         };
-        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let executor = HookExecutor::new(
+            HooksConfig::default(),
+            Some("/state/k3dev.yaml".into()),
+            "k3dev".to_string(),
+        );
         let (out_tx, _out_rx) = mpsc::channel::<OutputLine>(32);
         let run = tokio::spawn(async move { executor.execute_hook(&hook, out_tx).await });
 
@@ -474,7 +597,11 @@ mod terminal_tests {
             continue_on_error: false,
             timeout: 10,
         };
-        let executor = HookExecutor::new(HooksConfig::default(), None, "k3dev".to_string());
+        let executor = HookExecutor::new(
+            HooksConfig::default(),
+            Some("/state/k3dev.yaml".into()),
+            "k3dev".to_string(),
+        );
         let (out_tx, _out_rx) = mpsc::channel::<OutputLine>(32);
 
         let cut_short = timeout(

@@ -94,6 +94,10 @@ const DIAG_POD_GRACE_PERIOD_SECS: i64 = 0;
 /// How long to wait for the deep verification namespace to finish deleting.
 const DIAG_NAMESPACE_DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How often to look whether a pod is up or the namespace gone. The deep tests
+/// wait several times in a row, and what they wait for mostly takes a second.
+const DIAG_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
 /// Per-test timeout in seconds. Deep tests need longer than the default 10s.
 fn test_timeout(test_id: &str) -> Duration {
     let secs = match test_id {
@@ -124,6 +128,8 @@ fn docker_mgr() -> Result<DockerManager, String> {
 /// Shared check: Docker daemon reachable.
 async fn check_docker_accessible() -> Result<Option<String>, String> {
     let platform = PlatformInfo::detect().map_err(|e| e.to_string())?;
+    // Says why, when it is the selected endpoint that cannot be used
+    docker_mgr()?;
     if platform.is_docker_available().await {
         Ok(None)
     } else {
@@ -490,6 +496,7 @@ async fn execute_preflight_test(
                 .info()
                 .await
                 .map_err(|e| format!("daemon error: {}", e))?;
+            docker.check_engine().await.map_err(|e| e.to_string())?;
 
             let server_version = info.server_version.unwrap_or_default();
             let cgroup = info
@@ -500,13 +507,18 @@ async fn execute_preflight_test(
         }
         "pre_inotify" => {
             let docker = docker_mgr()?;
+            if docker.runs_in_vm().await.map_err(|e| format!("{e:#}"))? {
+                return Ok(Some(
+                    "not checked, Docker runs on another machine".to_string(),
+                ));
+            }
             let others = docker
                 .list_cluster_servers()
                 .await
                 .into_iter()
                 .filter(|c| *c != config.cluster_name)
                 .count();
-            match PlatformInfo::inotify_shortfall(others + 1) {
+            match PlatformInfo::inotify_shortfall(others + 1, false) {
                 Some(warning) => Err(warning),
                 None => Ok(None),
             }
@@ -523,8 +535,17 @@ async fn execute_preflight_test(
             let containers = info.containers.unwrap_or(0);
             let docker_root = info.docker_root_dir.unwrap_or_default();
 
+            // The daemon's data path names something else here, if anything
+            if docker.runs_in_vm().await.map_err(|e| format!("{e:#}"))? {
+                return Ok(Some(format!(
+                    "free space not checked, Docker runs on another machine; \
+                     {} images, {} containers",
+                    images, containers
+                )));
+            }
+
             // Disk space on Docker root dir via statvfs; fall back to summary
-            // counts if statvfs fails (e.g. path is remote).
+            // counts if statvfs fails (e.g. path is not readable).
             match nix::sys::statvfs::statvfs(docker_root.as_str()) {
                 Ok(stat) => {
                     #[allow(clippy::unnecessary_cast)]
@@ -962,10 +983,10 @@ async fn execute_test(test_id: &str, config: &ClusterConfig) -> Result<Option<St
         }
         "traefik_service" => {
             let mut kube = KubeOps::for_cluster(config);
-            if kube.service_exists("traefik", "kube-system").await {
-                Ok(None)
-            } else {
-                Err("traefik service not found in kube-system".to_string())
+            match kube.service_exists("traefik", "kube-system").await {
+                Ok(true) => Ok(None),
+                Ok(false) => Err("traefik service not found in kube-system".to_string()),
+                Err(e) => Err(format!("failed to query services: {}", e)),
             }
         }
         "local_path_provisioner" => {
@@ -1037,17 +1058,20 @@ async fn execute_test(test_id: &str, config: &ClusterConfig) -> Result<Option<St
                 }
             }
 
-            if failed.is_empty() {
-                Ok(Some(format!("{} port(s) reachable", passed)))
-            } else {
-                Err(format!("unreachable: {}", failed.join(", ")))
+            if !failed.is_empty() {
+                return Err(format!("unreachable: {}", failed.join(", ")));
             }
+            if let Some(conflict) = web_port_conflict(&docker, config).await {
+                return Err(conflict);
+            }
+            Ok(Some(format!("{} port(s) reachable", passed)))
         }
         "cidrs_distinct" => {
             // Two clusters sharing an index share their pod, service and DNS
             // CIDRs. k3dev allocates indices uniquely, so this only fires when
             // `cluster_index` was pinned by hand in a config file.
             let clashes: Vec<String> = crate::cluster::registry::all()
+                .map_err(|e| format!("{:#}", e))?
                 .into_iter()
                 .filter(|(name, idx)| *idx == config.cluster_index && name != &config.cluster_name)
                 .map(|(name, _)| name)
@@ -1145,7 +1169,7 @@ async fn execute_test(test_id: &str, config: &ClusterConfig) -> Result<Option<St
             match super::local_ca::trust_status(&ca_path).await {
                 TrustStatus::Trusted => Ok(None),
                 TrustStatus::NotTrusted => Err(format!(
-                    "not trusted — restart the cluster to install it, or run: {}",
+                    "not trusted — restart the cluster to install it, or trust it manually: {}",
                     super::local_ca::manual_trust_hint(&ca_path)
                 )),
                 TrustStatus::Unknown => Ok(Some("no known trust store to check".to_string())),
@@ -1322,7 +1346,7 @@ async fn wait_for_pod_running(
             Ok(_) => {}
             Err(_) => {}
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(DIAG_POLL_INTERVAL).await;
     }
 }
 
@@ -1347,7 +1371,7 @@ async fn wait_for_diag_namespace_gone(namespaces: &Api<Namespace>) -> Result<(),
         }
         match namespaces.get(DIAG_NAMESPACE).await {
             Err(_) => return Ok(()), // gone
-            Ok(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+            Ok(_) => tokio::time::sleep(DIAG_POLL_INTERVAL).await,
         }
     }
 }
@@ -1699,8 +1723,26 @@ async fn deep_volume(config: &ClusterConfig) -> Result<Option<String>, String> {
     }
 }
 
+/// Which of the cluster's web ports something other than the shared router
+/// answers on. A router whose config predates the marker route, as in a cluster
+/// an older k3dev started, gives no answer to judge by: that is no conflict.
+async fn web_port_conflict(docker: &DockerManager, config: &ClusterConfig) -> Option<String> {
+    if !config.use_router {
+        return None;
+    }
+    let ports = [config.http_port, config.https_port];
+    RouterManager::check_ports(docker, config, ports, Duration::from_secs(2))
+        .await
+        .conflict()
+}
+
 /// HTTP GET from host to Traefik — verifies full port mapping + Traefik chain
 async fn deep_host_http(config: &ClusterConfig) -> Result<Option<String>, String> {
+    // Any program on the port would give an HTTP response
+    if let Some(conflict) = web_port_conflict(&docker_mgr()?, config).await {
+        return Err(conflict);
+    }
+
     let host = if PlatformInfo::is_docker_remote() {
         PlatformInfo::docker_remote_host()
             .unwrap_or("127.0.0.1")
@@ -1711,7 +1753,9 @@ async fn deep_host_http(config: &ClusterConfig) -> Result<Option<String>, String
 
     let url = format!("http://{}:{}", host, config.http_port);
 
+    // A proxy could not reach the cluster
     let client = reqwest::Client::builder()
+        .no_proxy()
         .danger_accept_invalid_certs(true)
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -1753,18 +1797,18 @@ async fn deep_docker_in_container(config: &ClusterConfig) -> Result<Option<Strin
     }
 }
 
-/// Verify container runtime socket (macOS: /proc/1/root/run/docker.sock bypass)
+/// Verify container runtime socket (daemon in a VM: /proc/1/root/run/docker.sock bypass)
 async fn deep_runtime_socket(config: &ClusterConfig) -> Result<Option<String>, String> {
-    if cfg!(not(target_os = "macos")) {
+    let docker = docker_mgr()?;
+
+    if !docker.runs_in_vm().await.map_err(|e| format!("{e:#}"))? {
         return Ok(Some(
             "not applicable (Linux uses direct socket)".to_string(),
         ));
     }
 
-    let docker = docker_mgr()?;
-
-    // On macOS (Docker Desktop), k3s uses --container-runtime-endpoint /proc/1/root/run/docker.sock
-    // to bypass the proxy socket. Verify this path exists and is a socket.
+    // With the daemon in a VM, k3s reaches it through /proc/1/root/run/docker.sock
+    // to bypass the forwarded socket. Verify this path exists and is a socket.
     let output = docker
         .exec_in_container(
             &config.container_name,

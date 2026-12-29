@@ -42,11 +42,21 @@ pub fn init_logging(config: &LoggingConfig, cluster_name: &str) -> Result<()> {
 
     let level = parse_log_level(&config.level)?;
 
+    #[cfg(unix)]
+    let new_file = std::fs::symlink_metadata(&log_path).is_err();
+
     let file_appender = RollingFileAppender::builder()
         .rotation(Rotation::NEVER)
         .filename_prefix(log_filename)
         .build(log_dir)
         .context("Failed to create log file appender")?;
+
+    // Under sudo a new log would belong to root, and the user's own runs could
+    // not write to it. lchown, because the directory may be world-writable.
+    #[cfg(unix)]
+    if let (true, Some((uid, gid))) = (new_file, crate::cluster::PlatformInfo::sudo_caller()) {
+        let _ = std::os::unix::fs::lchown(&log_path, Some(uid), Some(gid));
+    }
 
     let file_layer = fmt::layer()
         .with_writer(file_appender)

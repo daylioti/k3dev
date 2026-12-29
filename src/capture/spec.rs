@@ -31,6 +31,8 @@ impl CaptureTarget {
 #[derive(Debug, Clone)]
 pub struct CaptureSpec {
     pub target: CaptureTarget,
+    /// The owning cluster's k3s container, which pods are looked up through.
+    pub k3s_container: String,
     /// Kubelet cgroup root of the owning cluster, used to disambiguate pods
     /// with the same namespace/name on a shared Docker daemon.
     pub cgroup_root: String,

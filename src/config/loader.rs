@@ -3,6 +3,7 @@ use once_cell::sync::Lazy;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::types::{
@@ -35,9 +36,20 @@ impl ConfigLoader {
         Ok(config)
     }
 
-    /// Load and parse the configuration file, returning the resolved config file path
-    pub fn load_with_path(&self) -> Result<(Config, PathBuf)> {
-        let path = self.find_config_file()?;
+    /// The config to run with and the file it came from, or the built-in
+    /// defaults and `None` when there is no config file anywhere.
+    ///
+    /// A file that was named, or found by the search, but cannot be used is an
+    /// error, never a reason for the defaults: they name a cluster too, and
+    /// the caller would act on that one instead of the one the file is about.
+    pub fn load_with_path(&self) -> Result<(Config, Option<PathBuf>)> {
+        self.load_found(self.find_config_file()?)
+    }
+
+    fn load_found(&self, found: Option<PathBuf>) -> Result<(Config, Option<PathBuf>)> {
+        let Some(path) = found else {
+            return Ok((Config::default(), None));
+        };
 
         let content = fs::read_to_string(&path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
@@ -46,25 +58,24 @@ impl ConfigLoader {
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
 
         self.resolve_placeholders(&mut config);
-        self.validate(&config)?;
+        self.validate(&config)
+            .with_context(|| format!("Invalid config file: {}", path.display()))?;
 
-        Ok((config, path))
+        Ok((config, Some(path)))
     }
 
     /// Search for configuration file in standard locations
-    fn find_config_file(&self) -> Result<PathBuf> {
+    fn find_config_file(&self) -> Result<Option<PathBuf>> {
         // If explicit path provided, use it
         if let Some(path) = &self.config_path {
-            let expanded = expand_home(path)?;
+            let expanded = named_config_path(path)?;
             if expanded.exists() {
-                return Ok(expanded);
+                return Ok(Some(expanded));
             }
             return Err(anyhow!("Config file not found: {}", path.display()));
         }
 
-        local_config_file()
-            .or_else(global_config_file)
-            .ok_or_else(|| anyhow!("No configuration file found in standard locations"))
+        Ok(local_config_file().or_else(global_config_file))
     }
 
     /// Replace @placeholder patterns with values from placeholders map
@@ -248,12 +259,24 @@ impl ConfigLoader {
     }
 }
 
+/// The path of a config file named by the user. An empty one, typically from an
+/// unset shell variable, is not taken as "none named": the search could find
+/// another cluster's config.
+pub fn named_config_path(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Err(anyhow!(
+            "The config file path is empty: give -c/--config a path, and set K3DEV_CONFIG to one or unset it"
+        ));
+    }
+    expand_home(path)
+}
+
 /// The project's config: `./k3dev.yml` (or `.yaml`) in the working directory
 pub fn local_config_file() -> Option<PathBuf> {
     ["./k3dev.yml", "./k3dev.yaml"]
         .into_iter()
         .map(PathBuf::from)
-        .find(|path| path.exists())
+        .find(|path| is_present(path))
 }
 
 /// The config used outside a project: the user's, else the system's (Linux
@@ -268,7 +291,18 @@ pub fn global_config_file() -> Option<PathBuf> {
         search_paths.push(PathBuf::from("/etc/k3dev/config.yml"));
         search_paths.push(PathBuf::from("/etc/k3dev/config.yaml"));
     }
-    search_paths.into_iter().find(|path| path.exists())
+    search_paths.into_iter().find(|path| is_present(path))
+}
+
+/// Whether the search stops at `path`. Only a path with nothing there is
+/// passed over: `Path::exists` also says no to a dangling link and to a file
+/// in a directory that cannot be searched, and going on to the next location
+/// would silently pick another cluster's config.
+fn is_present(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory),
+    }
 }
 
 /// Parse a document holding `commands:` and optionally `placeholders:`, in the
@@ -489,6 +523,99 @@ commands:
         exec: { target: { type: host }, cmd: "" }
 "#;
         assert!(parse_commands_document(missing_cmd, &HashMap::new()).is_err());
+    }
+
+    /// A directory of its own for one test, removed when it ends
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("k3dev-loader-{}-{}", name, std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, content).unwrap();
+            path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn load_named(path: &Path) -> Result<(Config, Option<PathBuf>)> {
+        ConfigLoader::new(path.to_str()).load_with_path()
+    }
+
+    #[test]
+    fn no_config_anywhere_gives_the_defaults() {
+        let (config, path) = ConfigLoader::new(None).load_found(None).unwrap();
+        assert_eq!(config.infrastructure.cluster_name, "k3dev");
+        assert_eq!(path, None);
+    }
+
+    #[test]
+    fn a_named_config_that_does_not_exist_is_an_error() {
+        let dir = TempDir::new("missing");
+        let error = load_named(&dir.0.join("my-projct.yml")).unwrap_err();
+        assert!(format!("{:#}", error).contains("my-projct.yml"));
+    }
+
+    #[test]
+    fn an_empty_config_path_is_an_error_that_says_so() {
+        let error = load_named(Path::new("")).unwrap_err();
+        assert!(format!("{:#}", error).contains("path is empty"));
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_used_is_an_error_naming_it() {
+        let dir = TempDir::new("broken");
+        let syntax = dir.file("syntax.yml", "infrastructure:\n  cluster_name: \"shop\n");
+        let invalid = dir.file("invalid.yml", "commands:\n  - name: \"\"\n");
+        let directory = dir.0.join("directory.yml");
+        fs::create_dir(&directory).unwrap();
+
+        for path in [syntax, invalid, directory] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let error = load_named(&path).unwrap_err();
+            assert!(format!("{:#}", error).contains(&name), "{:#}", error);
+            // The same file, come across by the search
+            let error = ConfigLoader::new(None).load_found(Some(path)).unwrap_err();
+            assert!(format!("{:#}", error).contains(&name), "{:#}", error);
+        }
+    }
+
+    #[test]
+    fn a_config_that_sets_nothing_is_valid() {
+        let dir = TempDir::new("empty");
+        for content in ["", "# nothing set yet\n", "infrastructure: {}\n"] {
+            let path = dir.file("k3dev.yml", content);
+            let (config, found) = load_named(&path).unwrap();
+            assert_eq!(config.infrastructure.cluster_name, "k3dev");
+            assert_eq!(found, Some(path));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_search_passes_over_nothing_but_absent_files() {
+        let dir = TempDir::new("search");
+        let file = dir.file("k3dev.yml", "");
+        let dangling = dir.0.join("dangling.yml");
+        std::os::unix::fs::symlink(dir.0.join("moved-away.yml"), &dangling).unwrap();
+
+        assert!(is_present(&file));
+        assert!(is_present(&dangling));
+        assert!(!is_present(&dir.0.join("absent.yml")));
+        assert!(!is_present(&file.join("below-a-file.yml")));
+        assert!(ConfigLoader::new(None).load_found(Some(dangling)).is_err());
     }
 
     #[test]

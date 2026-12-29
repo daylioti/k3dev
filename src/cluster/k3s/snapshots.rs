@@ -324,9 +324,10 @@ impl K3sManager {
 
         // Get docker socket path, docker root, and iptables mode
         let socket_path = self.platform.docker_socket_path().await?;
+        let daemon_in_vm = self.docker.runs_in_vm().await?;
         let docker_root = self.docker.get_docker_root_dir().await;
         let pv_storage_path = self.config.local_pv_storage_path(&docker_root);
-        let iptables_mode = PlatformInfo::detect_iptables_mode();
+        let iptables_mode = PlatformInfo::detect_iptables_mode(daemon_in_vm);
 
         // Build port mappings (no relay port, see create_cluster)
         let ports = self.config.port_mappings(PlatformInfo::is_docker_remote());
@@ -349,7 +350,7 @@ impl K3sManager {
                     &pv_storage_path
                 ),
                 cgroup_path = self.config.cgroup_root_path(),
-                prologue = Self::server_prologue(&self.config, use_proxy),
+                prologue = Self::server_prologue(&self.config, use_proxy, daemon_in_vm),
                 server = Self::k3s_server_args(&self.config, &docker_root, use_proxy),
             ),
         ];
@@ -372,7 +373,7 @@ impl K3sManager {
             // Docker volume for local PV storage
             (
                 self.config.local_pv_volume_name(),
-                pv_storage_path.clone(),
+                Self::LOCAL_PV_REFERENCE_PATH.to_string(),
                 "volume".to_string(),
             ),
         ];
@@ -385,7 +386,8 @@ impl K3sManager {
             volumes.insert(
                 0,
                 (
-                    self.platform.docker_socket_mount_source(&socket_path),
+                    self.platform
+                        .docker_socket_mount_source(&socket_path, daemon_in_vm),
                     Self::HOST_DOCKER_SOCK.to_string(),
                     String::new(),
                 ),
@@ -440,6 +442,7 @@ impl K3sManager {
             self.discard_container().await;
             return Err(e);
         }
+        self.release_pv_duplicates().await;
         self.report_limits(output_tx).await;
 
         // The entrypoint blocks until these land (see create_cluster)
@@ -574,6 +577,7 @@ impl K3sManager {
             .send(OutputLine::info("Removing snapshot images..."))
             .await;
 
+        let mut failures = Vec::new();
         let mut removed_count = 0;
         for snapshot in snapshots {
             match self.docker.remove_image(&snapshot).await {
@@ -583,6 +587,7 @@ impl K3sManager {
                 }
                 Err(e) => {
                     tracing::warn!(snapshot = %snapshot, error = %e, "Failed to remove snapshot");
+                    failures.push(format!("{:#}", e));
                 }
             }
         }
@@ -596,6 +601,9 @@ impl K3sManager {
                 .await;
         }
 
+        if !failures.is_empty() {
+            anyhow::bail!("{}", failures.join("; "));
+        }
         Ok(())
     }
 }
