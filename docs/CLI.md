@@ -39,7 +39,7 @@ See [DESKTOP.md](DESKTOP.md).
 
 | Command | Description |
 |---------|-------------|
-| `k3dev preflight` | Verify the host is ready to start a cluster (Docker, ports, cgroups, etc.). Non-zero exit on failure. |
+| `k3dev preflight` | Verify the host is ready to start a cluster (Docker, its cgroup driver, ports, etc.). Non-zero exit on failure, with the same fix `start` would suggest. |
 | `k3dev diagnostics` | Run the full diagnostics suite against a running cluster. Non-zero exit if any check fails. |
 | `k3dev bench` | Benchmark k3dev's own startup performance + data-path functionality. Non-zero exit if a phase is over budget. Add `--json` for machine-readable output. |
 
@@ -50,15 +50,16 @@ Output is streamed as each check runs, with a pass/fail summary at the end.
 stats — and the end-to-end time until pods become visible after opening k3dev
 (scheduler gating included). Per-phase budgets are overridable via
 `K3DEV_BENCH_<PHASE>_MS` (e.g. `K3DEV_BENCH_TIME_TO_PODS_E2E_MS=4000`). With no
-running cluster, cluster-dependent phases are skipped (exit 0). The
-`test/perf.sh` script and `tests/perf.rs` (run with `K3DEV_PERF=1`) wrap this
-as the one-command automatic trigger.
+running cluster, cluster-dependent phases are skipped (exit 0); when Docker does
+not answer, the status check fails (exit 1). The `perf` suite
+of the local end-to-end tests (`test/run.sh perf`) runs it in a throwaway VM and
+compares the phases with earlier runs.
 
 ## Networking
 
 | Command | Description |
 |---------|-------------|
-| `k3dev update-hosts` | Sync `/etc/hosts` with ingress entries. Falls back to printing lines if the file is read-only or requires sudo. |
+| `k3dev update-hosts` | Sync `/etc/hosts` with ingress entries. Run it without `sudo`: it asks for sudo only to write the file, and prints the lines if that fails or the file is read-only. Exits `1` and leaves the file alone when the cluster cannot be asked. |
 
 ## Pod Operations
 
@@ -132,12 +133,28 @@ k3dev docker images
 k3dev docker logs -f <container>
 ```
 
-On macOS, Docker Desktop's socket hides the clusters' pod containers, so
-`k3dev docker` goes through a shared `k3dev-docker-relay` container to the VM's
-raw Docker socket. The relay serves every cluster, listens on a Docker-assigned
-port bound to `127.0.0.1` only, and is removed once no cluster is running. On
-Linux, or with a TCP or remote Docker endpoint, `docker` runs directly with your
-own environment.
+Docker Desktop's socket hides the clusters' pod containers. When the daemon runs
+in a VM (always on macOS; on Linux with Docker Desktop, Colima or Rancher
+Desktop), `k3dev docker` therefore goes through a shared `k3dev-docker-relay`
+container to the VM's raw Docker socket. The relay serves every cluster, listens
+on a Docker-assigned port bound to `127.0.0.1` only, and is removed once no
+cluster is running. With a daemon on the same Linux machine, or a TCP or remote
+Docker endpoint, `docker` runs directly with your own environment, plus a
+`DOCKER_HOST` when k3dev found the daemon at a socket `docker` would not look for.
+`start`, `stop` and `destroy` use a relay of their own for the moment it takes to
+remove the cluster's pod containers.
+
+k3dev picks the daemon in the order the `docker` command does: `DOCKER_HOST`, the
+context named by `DOCKER_CONTEXT`, the context selected with `docker context use`.
+Contexts and registry logins are read from `~/.docker`, or from the directory in
+`DOCKER_CONFIG`. Only when none of them selects a daemon does k3dev try the
+well-known socket locations.
+
+A selected daemon that k3dev cannot use is an error that names it, never replaced
+by another one: a socket that does not exist, a context that does not exist, or an
+address other than `unix://`, `tcp://` or `http://`. `ssh://` is not supported.
+If a removed tool left its context selected, `docker context use default` goes
+back to the default daemon.
 
 ## Examples
 
@@ -168,3 +185,13 @@ k3dev record run --name after -- ./load-test.sh && k3dev record compare before a
 |------|---------|
 | `0` | Success |
 | `1` | Operation failed, timed out, or a health check reported failures |
+
+`start` and `restart` also exit `1` when the cluster came up but the shared
+router, Traefik or a lifecycle hook failed. The last line names what failed, and
+the cluster stays up. Hooks with `continue_on_error: true` and
+`on_snapshot_created` hooks only print a warning. So does an `/etc/hosts` update
+that needs root.
+
+Every lifecycle command exits `1` when Docker is missing or not running,
+including `stop` and `destroy`: k3dev cannot tell then whether there is anything
+to stop.
