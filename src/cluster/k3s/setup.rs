@@ -45,8 +45,10 @@ impl K3sManager {
 
         let start_time = std::time::Instant::now();
         let mut interval = Duration::from_millis(100); // Start fast
-        let max_interval = Duration::from_secs(2);
-        let max_attempts = 40; // More attempts with faster initial intervals
+                                                       // Kept short: every start waits here, and with a longer interval for
+                                                       // most of it after the API had come up
+        let max_interval = Duration::from_millis(250);
+        let max_attempts = 360; // About 90 seconds
         let mut last_progress_report = std::time::Instant::now();
 
         // Use remote host address when Docker is remote, otherwise localhost
@@ -95,7 +97,7 @@ impl K3sManager {
             }
 
             sleep(interval).await;
-            // Exponential backoff: 100ms, 200ms, 400ms, 800ms, 1600ms, 2000ms (capped)
+            // 100ms, 200ms, then 250ms
             interval = std::cmp::min(interval * 2, max_interval);
         }
 
@@ -288,14 +290,10 @@ impl K3sManager {
     /// entries are renamed to the cluster name and merged in by name, so several
     /// k3dev clusters (and any pre-existing contexts) coexist.
     pub(super) async fn setup_kubeconfig(&self) -> Result<()> {
-        let kube_dir = dirs::home_dir()
-            .ok_or_else(|| anyhow!("Cannot find home directory"))?
-            .join(".kube");
-
-        // Create .kube directory if it doesn't exist
-        fs::create_dir_all(&kube_dir).await?;
-
-        let kubeconfig_path = kube_dir.join("config");
+        let kubeconfig_path = self.config.user_kubeconfig_path();
+        if let Some(dir) = kubeconfig_path.parent() {
+            fs::create_dir_all(dir).await?;
+        }
         let api_port = self.config.live_api_port(&self.docker).await;
 
         // Wait for k3s to generate kubeconfig
@@ -339,7 +337,16 @@ impl K3sManager {
     pub(super) async fn cleanup_kubeconfig(&self) -> Result<()> {
         // Ignore errors as entries might not exist
         let name = self.config.context_name();
-        let _ = KubeOps::cleanup_kubeconfig_entries(&name, &name, &name).await;
+        let _ =
+            KubeOps::cleanup_kubeconfig_entries(&self.config.user_kubeconfig_path(), &name).await;
+        // The pinned copy holds the keys of a cluster that is gone. Hooks and
+        // host commands are still pointed at its path, and reach no cluster.
+        let pinned = self.config.pinned_kubeconfig_path();
+        if let Err(e) = tokio::fs::remove_file(&pinned).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Failed to remove {}: {}", pinned.display(), e);
+            }
+        }
         Ok(())
     }
 

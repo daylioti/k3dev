@@ -449,7 +449,8 @@ impl App {
             if self.pod_detail_panel.is_open() {
                 match code {
                     KeyCode::PageUp => {
-                        self.pod_detail_panel.scroll_up();
+                        let h = self.detail_visible_height();
+                        self.pod_detail_panel.scroll_up(h);
                         return;
                     }
                     KeyCode::PageDown => {

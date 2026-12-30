@@ -412,6 +412,10 @@ fn is_root() -> bool {
 /// Longest the trust installation may wait on a password or a system dialog.
 const INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+/// How long the output of a command that is over, or given up on, is still
+/// read.
+const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Run `argv` so that it can prompt the user: under the TUI its `/dev/tty`
 /// is a pty shown in the output popup, headless it keeps the real terminal.
 /// Output is streamed to `output_tx`. Returns whether it exited successfully.
@@ -492,8 +496,16 @@ async fn run_interactive(argv: &[String], output_tx: &mpsc::Sender<OutputLine>) 
     if status.is_err() {
         let _ = child.kill().await;
     }
-    let _ = stdout.await;
-    let _ = stderr.await;
+    // Not for as long as the output stays open: a command run as root cannot
+    // be killed from here, and keeps it open while it waits for its password.
+    for mut reader in [stdout, stderr] {
+        if tokio::time::timeout(OUTPUT_GRACE, &mut reader)
+            .await
+            .is_err()
+        {
+            reader.abort();
+        }
+    }
     if let Some(pty_io) = pty_io {
         pty_io.finish().await;
     }

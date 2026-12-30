@@ -7,8 +7,9 @@ use tokio::time::sleep;
 
 use super::config::{ClusterConfig, NODEPORT_HTTP, NODEPORT_HTTPS};
 use super::docker::DockerManager;
-use super::kube_ops::KubeOps;
+use super::kube_ops::{KubeOps, ProbeTiming};
 use super::local_ca;
+use super::platform::PlatformInfo;
 use crate::ui::components::OutputLine;
 
 /// Traefik ingress controller manager
@@ -17,6 +18,9 @@ pub struct TraefikManager {
     config: Arc<ClusterConfig>,
     kube_ops: KubeOps,
 }
+
+/// Selects Traefik's pods
+const TRAEFIK_PODS: &str = "app.kubernetes.io/name=traefik";
 
 impl TraefikManager {
     pub fn new(config: Arc<ClusterConfig>) -> Self {
@@ -50,6 +54,7 @@ impl TraefikManager {
         });
         configured?;
         self.apply_dashboard_route().await?;
+        self.wait_for_dashboard_route().await;
 
         let _ = output_tx
             .send(OutputLine::success("Traefik configured successfully"))
@@ -215,13 +220,56 @@ spec:
         self.kube_ops.apply_yaml(&route).await
     }
 
+    /// Give Traefik a moment to take up the dashboard route, asked the way a
+    /// browser would ask. It answers before it has read its routes from the
+    /// cluster, and until then every host is a 404: the dashboard's, and those
+    /// of whatever else the cluster serves.
+    ///
+    /// Only a moment, and no error after it: the cluster is up either way.
+    async fn wait_for_dashboard_route(&self) {
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        let domain = self.config.traefik_dashboard_domain();
+        let port = self.config.https_port;
+        let host = PlatformInfo::docker_remote_host().unwrap_or("127.0.0.1");
+        let Ok(address) = tokio::net::lookup_host((host, port))
+            .await
+            .map(|mut found| found.next())
+        else {
+            return;
+        };
+        let Some(address) = address else { return };
+        let Ok(client) = reqwest::Client::builder()
+            .no_proxy()
+            .danger_accept_invalid_certs(true)
+            .resolve(&domain, address)
+            .connect_timeout(Duration::from_secs(1))
+            .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
+            return;
+        };
+        let url = format!("https://{}:{}/dashboard/", domain, port);
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < LIMIT {
+            if let Ok(answer) = client.get(&url).send().await {
+                if answer.status() != reqwest::StatusCode::NOT_FOUND {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        tracing::debug!("The dashboard route was not served within {:?}", LIMIT);
+    }
+
     /// Wait until Traefik answers on the cluster's HTTP port.
     ///
     /// Asked there and not of the API: after a restart, or a start from a
     /// snapshot, the API goes on listing the pods as they were before, ready,
     /// until the kubelet reports again. An answer takes a ready pod and its
     /// route through the Service, which is all the router needs too.
-    async fn wait_for_traefik(&self, output_tx: &mpsc::Sender<OutputLine>) -> Result<()> {
+    async fn wait_for_traefik(&mut self, output_tx: &mpsc::Sender<OutputLine>) -> Result<()> {
         let _ = output_tx
             .send(OutputLine::info("Waiting for Traefik to be ready..."))
             .await;
@@ -230,10 +278,41 @@ spec:
         let timeout = Duration::from_secs(180);
         let start = Instant::now();
         let mut last_progress_report = Instant::now();
+        let mut probe = ProbeTiming::NoProbe;
+        // An answer is not all after a restart: the kubelet has yet to report
+        // the pod that gave it, and reports it as not ready first. See
+        // `KubeOps::pod_ready_since`.
+        const REPORT_LIMIT: Duration = Duration::from_secs(20);
+        let node_started = docker
+            .container_started_at(&self.config.container_name)
+            .await;
+        let mut answered: Option<Instant> = None;
 
         while start.elapsed() < timeout {
+            // In a new cluster the Deployment appears a moment after the API
+            if probe == ProbeTiming::NoProbe {
+                probe = self.tune_readiness_probe().await;
+                if probe == ProbeTiming::Changed {
+                    // The pod that answers now is about to be replaced, and
+                    // for a moment at the end of that nothing may answer
+                    self.wait_for_new_pods().await;
+                }
+            }
             if self.traefik_answers(&docker).await {
-                return Ok(());
+                let reported = match (node_started, answered) {
+                    // Not held up by what cannot be told, nor for long
+                    (None, _) => true,
+                    (_, Some(at)) if at.elapsed() >= REPORT_LIMIT => true,
+                    (Some(since), _) => self
+                        .kube_ops
+                        .pod_ready_since("kube-system", TRAEFIK_PODS, since)
+                        .await
+                        .unwrap_or(true),
+                };
+                if reported {
+                    return Ok(());
+                }
+                answered.get_or_insert_with(Instant::now);
             }
 
             if last_progress_report.elapsed() >= Duration::from_secs(30) {
@@ -256,15 +335,81 @@ spec:
         ))
     }
 
-    /// Whether anything answers HTTP on the NodePort the router forwards to. A
-    /// 404 will do: that is Traefik without a route for the request.
+    /// Have Traefik's readiness probed every second from its start, where
+    /// the chart says every ten seconds, after two. Returns whether the
+    /// Deployment has that now.
+    ///
+    /// A kubelet that has just started puts every first probe off by a random
+    /// part of its period, so that they do not all come at once. Only a ready
+    /// pod gets requests, so with the chart's period a start of the cluster
+    /// waited for Traefik up to ten seconds longer than Traefik took.
+    ///
+    /// Set on the Deployment and not through the chart's values: those have
+    /// to stay as the image was built with, see `apply_traefik_config`. The
+    /// first time, this replaces the pod with one that has the new probe.
+    async fn tune_readiness_probe(&mut self) -> ProbeTiming {
+        const PERIOD_SECONDS: i32 = 1;
+        // The chart's single failure would now mean one slow second
+        const FAILURE_THRESHOLD: i32 = 3;
+        match self
+            .kube_ops
+            .set_readiness_probe_timing(
+                "traefik",
+                "kube-system",
+                "traefik",
+                PERIOD_SECONDS,
+                FAILURE_THRESHOLD,
+            )
+            .await
+        {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::debug!("Traefik readiness probe not tuned yet: {:#}", e);
+                ProbeTiming::NoProbe
+            }
+        }
+    }
+
+    /// Bring Traefik to the state a snapshot should hold: no rollout under
+    /// way, and the readiness probe as k3dev sets it.
+    ///
+    /// Traefik answers as soon as one pod does, which can be in the middle of
+    /// a rollout: where the image did not come with k3dev's chart values, the
+    /// chart is upgraded to them, and that upgrade also puts the probe back to
+    /// the chart's. A snapshot taken then would go through the rest of it, and
+    /// the probe change after it, on every start.
+    pub async fn settle_for_snapshot(&mut self) {
+        self.wait_for_new_pods().await;
+        if self.tune_readiness_probe().await == ProbeTiming::Changed {
+            self.wait_for_new_pods().await;
+        }
+    }
+
+    /// Wait for the rollout that a change to the Deployment has started. Its
+    /// state is the API's to tell even right after a restart: the pods of the
+    /// new revision did not exist before.
+    async fn wait_for_new_pods(&mut self) {
+        let settled = self
+            .kube_ops
+            .wait_for_rollout("traefik", "kube-system", Duration::from_secs(90))
+            .await;
+        if !matches!(settled, Ok(true)) {
+            tracing::warn!("Traefik rollout not finished: {:?}", settled);
+        }
+    }
+
+    /// Whether anything answers HTTP on the NodePorts the router forwards to.
+    /// A 404 will do: that is Traefik without a route for the request, which
+    /// is also what it has to say to plain HTTP on its HTTPS port.
     ///
     /// Runs inside the cluster's container, whose address the host cannot
     /// always reach, and which publishes no HTTP port when there is a router.
     async fn traefik_answers(&self, docker: &DockerManager) -> bool {
         let request = format!(
-            "wget -S -T 1 -Y off -O /dev/null http://{}:{}/ 2>&1 | grep -q HTTP/",
-            self.config.container_name, NODEPORT_HTTP
+            "for port in {} {}; do \
+               wget -S -T 1 -Y off -O /dev/null http://{}:$port/ 2>&1 | grep -q HTTP/ || exit 1; \
+             done",
+            NODEPORT_HTTP, NODEPORT_HTTPS, self.config.container_name
         );
         let command = ["sh", "-c", &request];
         let exec = docker.exec_in_container(&self.config.container_name, &command);

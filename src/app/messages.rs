@@ -128,7 +128,10 @@ pub enum AppMessage {
     ImageArchUpdated(HashMap<String, String>),
 
     /// Hosts update requires sudo — contains the file content to write
-    NeedsSudoHostsWrite { content: String, count: usize },
+    NeedsSudoHostsWrite {
+        content: crate::cluster::PendingHosts,
+        count: usize,
+    },
 
     /// Capture status line (tcpdump stderr or orchestrator-emitted info).
     CaptureStatus(String),

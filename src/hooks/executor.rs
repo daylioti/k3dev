@@ -183,52 +183,33 @@ impl HookExecutor {
         let stderr = child.stderr.take();
 
         // Spawn tasks to read stdout and stderr
-        let stdout_tx = output_tx.clone();
-        let mut stdout_handle = tokio::spawn(async move {
-            if let Some(stdout) = stdout {
-                let reader = BufReader::new(stdout);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = stdout_tx
-                        .send(OutputLine::info(format!("  {}", line)))
-                        .await;
-                }
-            }
-        });
-
-        let stderr_tx = output_tx.clone();
-        let mut stderr_handle = tokio::spawn(async move {
-            if let Some(stderr) = stderr {
-                let reader = BufReader::new(stderr);
-                let mut lines = reader.lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let _ = stderr_tx
-                        .send(OutputLine::warning(format!("  {}", line)))
-                        .await;
-                }
-            }
-        });
+        let mut stdout_handle = tokio::spawn(forward_lines(stdout, output_tx.clone(), |text| {
+            OutputLine::info(text)
+        }));
+        let mut stderr_handle = tokio::spawn(forward_lines(stderr, output_tx.clone(), |text| {
+            OutputLine::warning(text)
+        }));
 
         // Wait for the process with timeout
         let timeout_duration = Duration::from_secs(hook.timeout);
         let result = timeout(timeout_duration, child.wait()).await;
 
         if result.is_err() {
-            // Its output only ends with the process, so kill it first. What it
-            // started can live on with that output open, hence the short wait.
+            // Its output only ends with the process, so kill it first
             let _ = child.kill().await;
-            let _ = timeout(Duration::from_millis(200), async {
-                let _ = (&mut stdout_handle).await;
-                let _ = (&mut stderr_handle).await;
-            })
-            .await;
-            stdout_handle.abort();
-            stderr_handle.abort();
-        } else {
-            // Wait for output tasks to complete
-            let _ = stdout_handle.await;
-            let _ = stderr_handle.await;
         }
+        // The command is over, and what it wrote is read within a moment. The
+        // output itself can stay open for much longer: a process the command
+        // left in the background holds it for as long as it runs. Hence the
+        // short wait, where waiting for the end would take the hook's timeout
+        // out of force.
+        let _ = timeout(OUTPUT_GRACE, async {
+            let _ = (&mut stdout_handle).await;
+            let _ = (&mut stderr_handle).await;
+        })
+        .await;
+        stdout_handle.abort();
+        stderr_handle.abort();
         if let Some(pty_io) = pty_io {
             pty_io.finish().await;
         }
@@ -247,6 +228,35 @@ impl HookExecutor {
             Ok(Err(e)) => Err(anyhow!("Failed to execute command: {}", e)),
             Err(_) => Err(anyhow!("Command timed out after {} seconds", hook.timeout)),
         }
+    }
+}
+
+/// How long a hook's output is still read after its command has ended
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// Pass a hook's output on, line by line.
+///
+/// Bytes that are not UTF-8 are replaced, not refused: giving up on them would
+/// close the output under the command, which then dies of the next write.
+async fn forward_lines<R>(
+    source: Option<R>,
+    output_tx: mpsc::Sender<OutputLine>,
+    line: fn(String) -> OutputLine,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some(source) = source else { return };
+    let mut reader = BufReader::new(source);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let text = text.trim_end_matches(['\n', '\r']);
+        let _ = output_tx.send(line(format!("  {}", text))).await;
     }
 }
 
@@ -406,6 +416,51 @@ mod failure_tests {
         assert!(rx.recv().await.is_none());
         let took = start.elapsed();
         assert!(took < Duration::from_secs(4), "took {:?}", took);
+    }
+
+    /// One hook on its own: its result, what it printed, and how long it took
+    async fn run_one(command: &str, timeout: u64) -> (Result<()>, Vec<String>, Duration) {
+        let _guard = crate::tty::test_guard().await;
+        let hook = HookCommand {
+            name: "one".to_string(),
+            command: command.to_string(),
+            workdir: None,
+            env: HashMap::new(),
+            continue_on_error: false,
+            timeout,
+        };
+        let executor = HookExecutor::new(
+            HooksConfig::default(),
+            Some("/state/k3dev.yaml".into()),
+            "k3dev".to_string(),
+        );
+        let (tx, mut rx) = mpsc::channel::<OutputLine>(32);
+        let start = std::time::Instant::now();
+        let result = executor.execute_hook(&hook, tx).await;
+        let took = start.elapsed();
+        let mut lines = Vec::new();
+        while let Some(line) = rx.recv().await {
+            lines.push(line.content);
+        }
+        (result, lines, took)
+    }
+
+    /// A command that has ended is not waited for any longer, whatever it
+    /// left running with its output open
+    #[tokio::test]
+    async fn a_hook_is_over_when_its_command_is() {
+        let (result, lines, took) = run_one("sleep 6 & echo begun", 30).await;
+        assert!(result.is_ok(), "{:?}", result);
+        assert!(lines.iter().any(|l| l.contains("begun")), "{:?}", lines);
+        assert!(took < Duration::from_secs(4), "took {:?}", took);
+    }
+
+    #[tokio::test]
+    async fn output_that_is_not_utf8_is_shown_and_does_not_end_the_hook() {
+        let (result, lines, _) = run_one("printf 'caf\\351\\n'; echo after", 10).await;
+        assert!(result.is_ok(), "{:?}", result);
+        assert!(lines.iter().any(|l| l.contains("caf")), "{:?}", lines);
+        assert!(lines.iter().any(|l| l.contains("after")), "{:?}", lines);
     }
 
     #[tokio::test]

@@ -13,16 +13,13 @@ pub struct PortForwardDetector {
 }
 
 impl PortForwardDetector {
-    pub fn new() -> Self {
+    /// A detector for one cluster. Bound to its context: the kubeconfig's
+    /// current one may be any other cluster, whose pods are not this one's
+    /// forwards.
+    pub fn for_cluster(config: &crate::cluster::ClusterConfig) -> Self {
         Self {
-            kube_ops: KubeOps::new(),
+            kube_ops: KubeOps::for_cluster(config),
         }
-    }
-}
-
-impl Default for PortForwardDetector {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

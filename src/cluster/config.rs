@@ -83,14 +83,29 @@ fn resolve_api_port(pinned: Option<u16>, cluster_index: u16) -> u16 {
 
 /// Parse additional ports from string format "host:container" to tuple
 fn parse_port_mapping(s: &str) -> Option<(u16, u16)> {
-    let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() == 2 {
-        let host = parts[0].parse().ok()?;
-        let container = parts[1].parse().ok()?;
-        Some((host, container))
-    } else {
-        None
-    }
+    let (host, container) = s.trim().split_once(':')?;
+    let host: u16 = host.trim().parse().ok()?;
+    let container: u16 = container.trim().parse().ok()?;
+    // A host port of 0 leaves the choice to Docker
+    (container != 0).then_some((host, container))
+}
+
+/// Every entry of `additional_ports`, or an error naming the first that is not
+/// a port mapping. Skipping it would start the cluster without the port, and
+/// say nothing.
+fn parse_additional_ports(entries: &[String]) -> anyhow::Result<Vec<(u16, u16)>> {
+    entries
+        .iter()
+        .map(|entry| {
+            parse_port_mapping(entry).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "infrastructure.additional_ports: \"{}\" is not a port mapping. Use \
+                     \"host_port:container_port\" with TCP port numbers, e.g. \"8080:80\"",
+                    entry
+                )
+            })
+        })
+        .collect()
 }
 
 /// Reads the cluster registry but records nothing in it; whatever may bring the
@@ -99,11 +114,7 @@ impl TryFrom<InfrastructureConfig> for ClusterConfig {
     type Error = anyhow::Error;
 
     fn try_from(infra: InfrastructureConfig) -> anyhow::Result<Self> {
-        let additional_ports: Vec<(u16, u16)> = infra
-            .additional_ports
-            .iter()
-            .filter_map(|s| parse_port_mapping(s))
-            .collect();
+        let additional_ports = parse_additional_ports(&infra.additional_ports)?;
 
         let container_name = infra.container_name();
         let network_name = infra.network_name();
@@ -199,6 +210,34 @@ impl ClusterConfig {
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".kube")
             .join("config")
+    }
+
+    /// How long an operation on this cluster may take: `base` for k3dev's own
+    /// part, and for every hook the time its configuration gives it. A hook
+    /// allowed to run that long is not what the limit is there to stop.
+    pub fn operation_limit(&self, base: std::time::Duration) -> std::time::Duration {
+        let hooks = &self.hooks;
+        let seconds: u64 = [
+            &hooks.on_cluster_available,
+            &hooks.on_services_deployed,
+            &hooks.on_snapshot_created,
+        ]
+        .into_iter()
+        .flatten()
+        .map(|hook| hook.timeout)
+        .sum();
+        base + std::time::Duration::from_secs(seconds)
+    }
+
+    /// The kubeconfig this cluster's context is merged into: the one the
+    /// configuration names, which is also the one k3dev's own clients read,
+    /// or the default one.
+    pub fn user_kubeconfig_path(&self) -> PathBuf {
+        match self.kubeconfig.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => crate::config::expand_home(std::path::Path::new(path))
+                .unwrap_or_else(|_| PathBuf::from(path)),
+            None => Self::kubeconfig_path(),
+        }
     }
 
     /// Root of the k3dev state directory. Unit tests get one of their own per
@@ -471,6 +510,71 @@ impl ClusterConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hooks_get_their_time_on_top_of_the_operation_limit() {
+        let base = std::time::Duration::from_secs(300);
+        let mut config = ClusterConfig::default();
+        assert_eq!(config.operation_limit(base), base);
+
+        let hook = |timeout| crate::config::HookCommand {
+            name: "wait".to_string(),
+            command: "true".to_string(),
+            workdir: None,
+            env: Default::default(),
+            continue_on_error: false,
+            timeout,
+        };
+        config.hooks.on_cluster_available = vec![hook(600)];
+        config.hooks.on_services_deployed = vec![hook(30), hook(30)];
+        assert_eq!(config.operation_limit(base).as_secs(), 960);
+    }
+
+    /// Where the clients of a cluster look for it is where it is written
+    #[test]
+    fn the_cluster_is_merged_into_the_kubeconfig_the_configuration_names() {
+        let named = ClusterConfig {
+            kubeconfig: Some("/somewhere/else.yaml".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            named.user_kubeconfig_path(),
+            PathBuf::from("/somewhere/else.yaml")
+        );
+        for unset in [None, Some(String::new())] {
+            let config = ClusterConfig {
+                kubeconfig: unset,
+                ..Default::default()
+            };
+            assert_eq!(
+                config.user_kubeconfig_path(),
+                ClusterConfig::kubeconfig_path()
+            );
+        }
+    }
+
+    #[test]
+    fn additional_ports_are_host_and_container_port() {
+        let entries = ["8080:80".to_string(), " 0:9000 ".to_string()];
+        let ports = parse_additional_ports(&entries).unwrap();
+        assert_eq!(ports, vec![(8080, 80), (0, 9000)]);
+    }
+
+    /// Not left out: the cluster would start without the port, and say nothing
+    #[test]
+    fn an_entry_that_is_no_port_mapping_is_an_error_naming_it() {
+        for entry in [
+            "127.0.0.1:8080:80",
+            "8080",
+            "5353:53/udp",
+            "abc",
+            "80:0",
+            "70000:80",
+        ] {
+            let error = parse_additional_ports(&[entry.to_string()]).unwrap_err();
+            assert!(error.to_string().contains(entry), "{}", error);
+        }
+    }
 
     /// The tests of a process share its state directory and end in any order,
     /// and statics are never dropped: only the process's own exit comes after

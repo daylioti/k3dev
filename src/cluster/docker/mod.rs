@@ -385,6 +385,32 @@ impl DockerManager {
         }
     }
 
+    /// What tells this Docker daemon from another one, if it says
+    pub async fn daemon_id(&self) -> Option<String> {
+        self.client
+            .info()
+            .await
+            .ok()?
+            .id
+            .filter(|id| !id.is_empty())
+    }
+
+    /// When the container was last started, if it runs
+    pub async fn container_started_at(&self, name: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        let info = self
+            .client
+            .inspect_container(name, None::<InspectContainerOptions>)
+            .await
+            .ok()?;
+        let state = info.state?;
+        if state.running != Some(true) {
+            return None;
+        }
+        chrono::DateTime::parse_from_rfc3339(&state.started_at?)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Utc))
+    }
+
     /// Host port a container publishes for `container_port`, if any.
     /// Reads the create-time binding, so it also answers for a stopped container.
     pub async fn published_host_port(&self, name: &str, container_port: u16) -> Option<u16> {
@@ -1014,6 +1040,66 @@ impl DockerManager {
         }
     }
 
+    /// The running k3s server containers by cluster, or why Docker did not
+    /// say: for a caller that removes what belongs to a cluster not listed.
+    pub async fn running_cluster_servers(&self) -> Result<Vec<String>> {
+        let mut filters = HashMap::new();
+        filters.insert("label".to_string(), vec!["k3dev.cluster".to_string()]);
+        let containers = self
+            .client
+            .list_containers(Some(ListContainersOptions {
+                all: false,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .context("Failed to list the running clusters")?;
+        Ok(containers
+            .into_iter()
+            .filter_map(|c| {
+                let cluster = c.labels.as_ref()?.get("k3dev.cluster")?.clone();
+                Self::is_cluster_server(&c, &cluster).then_some(cluster)
+            })
+            .collect())
+    }
+
+    /// The index every existing cluster was created with, running or not, as
+    /// its k3s arguments tell it. A cluster whose arguments do not is left out.
+    pub async fn cluster_indexes(&self) -> std::collections::BTreeMap<String, u16> {
+        let mut indexes = std::collections::BTreeMap::new();
+        let servers = self
+            .list_containers_by_labels(vec!["k3dev.cluster".to_string()], true)
+            .await;
+        for container in servers {
+            let Some(cluster) = container
+                .labels
+                .as_ref()
+                .and_then(|l| l.get("k3dev.cluster"))
+                .cloned()
+            else {
+                continue;
+            };
+            if !Self::is_cluster_server(&container, &cluster) {
+                continue;
+            }
+            let Some(id) = container.id.as_deref() else {
+                continue;
+            };
+            let Ok(details) = self
+                .client
+                .inspect_container(id, None::<InspectContainerOptions>)
+                .await
+            else {
+                continue;
+            };
+            let args = details.config.and_then(|c| c.cmd).unwrap_or_default();
+            if let Some(index) = args.iter().find_map(|arg| index_of_cluster_cidr(arg)) {
+                indexes.insert(cluster, index);
+            }
+        }
+        indexes
+    }
+
     /// Cluster names taken from the `k3dev.cluster` label of running k3s server
     /// containers. Used to decide whether a host-wide cleanup would hit another
     /// cluster, and to mark clusters as up in the switcher.
@@ -1256,8 +1342,10 @@ impl DockerManager {
                 }) => return Ok(()),
                 Err(e) => {
                     if attempt == 4 {
-                        tracing::warn!(volume = %name, error = %e, "Failed to remove volume after retries");
-                        return Ok(());
+                        // Not passed over: a volume that stays holds the
+                        // cluster's state, which the next start would take up
+                        // again as if nothing had been deleted
+                        return Err(e).with_context(|| format!("Failed to remove volume {}", name));
                     }
                     tokio::time::sleep(Duration::from_millis(300)).await;
                 }
@@ -1403,6 +1491,11 @@ impl DockerManager {
             ..Default::default()
         };
 
+        // The commit moves the name to the new image. What it named before
+        // stays behind without a name, where no cleanup that goes by name
+        // finds it again.
+        let replaced = self.image_id(image).await;
+
         self.client
             .commit_container(options, config)
             .await
@@ -1414,7 +1507,88 @@ impl DockerManager {
             })?;
 
         tracing::info!(container = %container, image = %image, "Container committed to image");
+
+        if let Some(replaced) = replaced {
+            if self.image_id(image).await.as_deref() != Some(replaced.as_str()) {
+                self.remove_image_if_unnamed(&replaced).await;
+            }
+        }
         Ok(())
+    }
+
+    /// The id of the image a name stands for
+    async fn image_id(&self, image: &str) -> Option<String> {
+        self.client
+            .inspect_image(image, None::<InspectImageOptions>)
+            .await
+            .ok()
+            .and_then(|info| info.id)
+    }
+
+    /// Remove an image by id, unless a name still points at it or a container
+    /// uses it. Returns whether it was removed.
+    async fn remove_image_if_unnamed(&self, id: &str) -> bool {
+        let Ok(info) = self
+            .client
+            .inspect_image(id, None::<InspectImageOptions>)
+            .await
+        else {
+            return false;
+        };
+        if info.repo_tags.is_some_and(|tags| !tags.is_empty()) {
+            return false;
+        }
+        // Not forced: Docker then refuses an image that is still in use
+        match self
+            .client
+            .remove_image(id, None::<RemoveImageOptions>, None)
+            .await
+        {
+            Ok(_) => {
+                tracing::debug!(image = %id, "Unnamed image removed");
+                true
+            }
+            Err(e) => {
+                tracing::debug!(image = %id, "Unnamed image kept: {}", e);
+                false
+            }
+        }
+    }
+
+    /// Remove this cluster's snapshot images that no name points at any more,
+    /// and that nothing uses. Earlier versions left one behind whenever a
+    /// snapshot was replaced under the same name. Returns how many went.
+    pub async fn remove_unnamed_snapshots(&self, cluster: &str) -> usize {
+        let mut filters = HashMap::new();
+        filters.insert("dangling".to_string(), vec!["true".to_string()]);
+        filters.insert(
+            "label".to_string(),
+            vec![format!("k3dev.cluster={}", cluster)],
+        );
+        let options = Some(ListImagesOptions {
+            all: false,
+            filters: Some(filters),
+            ..Default::default()
+        });
+        let images = match self.client.list_images(options).await {
+            Ok(images) => images,
+            Err(e) => {
+                tracing::debug!("Failed to list unnamed snapshot images: {}", e);
+                return 0;
+            }
+        };
+
+        let mut removed = 0;
+        for image in images {
+            // Checked again here: the filters are the daemon's to apply
+            let is_snapshot = image.labels.get("k3dev.cluster").map(String::as_str)
+                == Some(cluster)
+                && image.labels.contains_key("k3dev.snapshot.created");
+            if is_snapshot && self.remove_image_if_unnamed(&image.id).await {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// List this cluster's images whose tag starts with `pattern`.
@@ -1491,14 +1665,19 @@ impl DockerManager {
             } else {
                 "0.0.0.0"
             };
-            exposed_ports.push(container_port.clone());
-            port_bindings.insert(
-                container_port,
-                Some(vec![PortBinding {
+            if !exposed_ports.contains(&container_port) {
+                exposed_ports.push(container_port.clone());
+            }
+            // Added to, not replaced: several host ports may lead to one
+            // container port
+            port_bindings
+                .entry(container_port)
+                .or_insert_with(|| Some(Vec::new()))
+                .get_or_insert_with(Vec::new)
+                .push(PortBinding {
                     host_ip: Some(host_ip.to_string()),
                     host_port: (port.host != 0).then(|| port.host.to_string()),
-                }]),
-            );
+                });
         }
 
         (exposed_ports, port_bindings)
@@ -2072,6 +2251,16 @@ fn published_ports_of(container: &str, ports: &PortMap) -> Vec<PublishedPort> {
     published
 }
 
+/// The cluster index in a k3s command line: its pod network is
+/// `10.{42 + 2 * index}.0.0/16`.
+fn index_of_cluster_cidr(args: &str) -> Option<u16> {
+    let (_, rest) = args.split_once("--cluster-cidr=10.")?;
+    let (octet, _) = rest.split_once('.')?;
+    let octet: u16 = octet.parse().ok()?;
+    let doubled = octet.checked_sub(42)?;
+    (doubled % 2 == 0).then_some(doubled / 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2277,6 +2466,39 @@ mod tests {
         let b = binding(&config, 6443);
         assert_eq!(b.host_ip.as_deref(), Some("0.0.0.0"));
         assert_eq!(b.host_port.as_deref(), Some("6451"));
+    }
+
+    #[test]
+    fn the_cluster_index_is_read_from_the_k3s_arguments() {
+        let args = |cidr: &str| {
+            format!(
+                "k3s server --docker --cluster-cidr={} --service-cidr=x",
+                cidr
+            )
+        };
+        assert_eq!(index_of_cluster_cidr(&args("10.42.0.0/16")), Some(0));
+        assert_eq!(index_of_cluster_cidr(&args("10.48.0.0/16")), Some(3));
+        // Not one of k3dev's
+        assert_eq!(index_of_cluster_cidr(&args("10.43.0.0/16")), None);
+        assert_eq!(index_of_cluster_cidr(&args("192.168.0.0/16")), None);
+        assert_eq!(index_of_cluster_cidr("k3s server"), None);
+    }
+
+    #[test]
+    fn host_ports_to_one_container_port_are_all_published() {
+        let config = ContainerRunConfig {
+            ports: vec![PortMapping::new(8080, 80), PortMapping::new(9090, 80)],
+            ..Default::default()
+        };
+        let (exposed, bindings) = DockerManager::port_bindings(&config);
+        assert_eq!(exposed, vec!["80/tcp".to_string()]);
+        let hosts: Vec<_> = bindings["80/tcp"]
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|b| b.host_port.clone().unwrap())
+            .collect();
+        assert_eq!(hosts, vec!["8080".to_string(), "9090".to_string()]);
     }
 
     #[test]

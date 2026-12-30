@@ -4,7 +4,10 @@ pub mod shell_session;
 pub mod timeline;
 
 pub(crate) use client::cluster_client_config;
-pub use client::{K8sClient, PendingPodInfo, PvcInfo};
+// The desktop app is part of the library alone
+#[allow(unused_imports)]
+pub use client::pod_status;
+pub use client::{error_text, K8sClient, PendingPodInfo, PvcInfo};
 pub use executor::PodExecutor;
 pub use shell_session::ShellSessionHandle;
 pub use timeline::{get_pod_timeline, PodTimeline};

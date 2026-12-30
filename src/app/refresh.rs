@@ -100,15 +100,15 @@ impl App {
         let message_tx = self.message_tx.clone();
         let entries = self.menu.get_ingress_entries().to_vec();
         let timeout = self.refresh_config.ingress_health_timeout;
+        let http_port = self.cluster_config.http_port;
 
         if entries.is_empty() {
             return;
         }
 
         tokio::spawn(async move {
-            let result =
-                tokio::time::timeout(timeout, IngressHealthChecker::check_endpoints(&entries))
-                    .await;
+            let checks = IngressHealthChecker::check_endpoints(&entries, http_port);
+            let result = tokio::time::timeout(timeout, checks).await;
 
             if let Ok(health) = result {
                 let _ = message_tx
@@ -401,9 +401,10 @@ impl App {
 
         let message_tx = self.message_tx.clone();
         let timeout = self.refresh_config.port_forward_timeout;
+        let config = Arc::clone(&self.cluster_config);
 
         tokio::spawn(async move {
-            let mut detector = PortForwardDetector::new();
+            let mut detector = PortForwardDetector::for_cluster(&config);
             let result = tokio::time::timeout(timeout, detector.detect()).await;
 
             let forwards = result.unwrap_or_default();

@@ -1126,7 +1126,7 @@ async fn execute_test(test_id: &str, config: &ClusterConfig) -> Result<Option<St
             if entries.is_empty() {
                 return Err("no ingress entries to check".to_string());
             }
-            let health = IngressHealthChecker::check_endpoints(&entries).await;
+            let health = IngressHealthChecker::check_endpoints(&entries, config.http_port).await;
             let unhealthy: Vec<_> = health
                 .iter()
                 .filter(|(_, s)| matches!(s, crate::cluster::IngressHealthStatus::Error))
@@ -1832,7 +1832,17 @@ async fn deep_runtime_socket(config: &ClusterConfig) -> Result<Option<String>, S
 async fn deep_cleanup(config: &ClusterConfig) -> Result<Option<String>, String> {
     let k8s = init_k8s_client(config).await?;
     let client = k8s.client().clone();
-    let namespaces: Api<Namespace> = Api::all(client);
+    let namespaces: Api<Namespace> = Api::all(client.clone());
+
+    // The test pods have nothing to finish: without this, each one is given
+    // its whole termination grace period, and the namespace stays for as long.
+    let pods: Api<Pod> = Api::namespaced(client.clone(), DIAG_NAMESPACE);
+    let _ = pods
+        .delete_collection(
+            &DeleteParams::default().grace_period(0),
+            &kube::api::ListParams::default(),
+        )
+        .await;
 
     // Delete namespace (cascades all resources)
     match namespaces

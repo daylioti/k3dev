@@ -162,7 +162,7 @@ pub struct App {
     pending_cluster_action: Option<ClusterAction>,
 
     // Pending interactive sudo for hosts update (content, host_count)
-    pending_sudo_hosts_content: Option<(String, usize)>,
+    pending_sudo_hosts_content: Option<(crate::cluster::PendingHosts, usize)>,
 
     // Cached data for pod stats merging
     running_pods_cache: Vec<ContainerStats>,
@@ -865,24 +865,12 @@ impl App {
     async fn run_interactive_sudo_hosts_update(
         &mut self,
         terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-        content: &str,
+        content: &crate::cluster::PendingHosts,
         count: usize,
     ) {
         use std::io::Write;
 
-        let hosts_path = if cfg!(windows) {
-            if let Ok(windir) = std::env::var("SystemRoot") {
-                std::path::PathBuf::from(windir)
-                    .join("System32")
-                    .join("drivers")
-                    .join("etc")
-                    .join("hosts")
-            } else {
-                std::path::PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
-            }
-        } else {
-            std::path::PathBuf::from("/etc/hosts")
-        };
+        let hosts_path = crate::cluster::hosts_file_path();
 
         // Exit raw mode so sudo can interact with the terminal
         let _ = crossterm::terminal::disable_raw_mode();
@@ -895,7 +883,10 @@ impl App {
 
         let success = if cfg!(windows) {
             // There is no sudo on Windows, try it directly
-            std::fs::write(&hosts_path, content).is_ok()
+            match content.content().await {
+                Ok(content) => std::fs::write(&hosts_path, content).is_ok(),
+                Err(_) => false,
+            }
         } else {
             let written = match crate::cli::write_hosts_with_sudo(content).await {
                 Ok(()) => true,
