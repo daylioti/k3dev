@@ -54,6 +54,17 @@ fn is_legacy_marker(line: &str) -> bool {
     }
 }
 
+/// Whether `host` can stand in a line of the hosts file. The host of an
+/// IngressRoute is free text out of its match rule, and a space, a `#` or a
+/// line break in it would add a name, a comment or a whole line of its own.
+fn is_hosts_file_name(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '*'))
+}
+
 /// Rewrite `current` so that this cluster owns exactly one line per host in
 /// `hosts`, returning the new content plus the entries it added.
 ///
@@ -489,7 +500,15 @@ impl IngressManager {
             }
         }
 
-        Ok(hosts.into_iter().collect())
+        let (hosts, skipped): (Vec<String>, Vec<String>) =
+            hosts.into_iter().partition(|host| is_hosts_file_name(host));
+        for host in skipped {
+            tracing::warn!(
+                host = %host.escape_debug(),
+                "Skipping an ingress host that is not a host name"
+            );
+        }
+        Ok(hosts)
     }
 
     /// Check if Traefik is deployed in the cluster
@@ -774,8 +793,8 @@ mod tests {
     }
 
     use super::{
-        hosts_change, hosts_to_publish, manual_advice, rewrite_hosts, HostsChange,
-        HostsUpdateResult, EDIT_FILE, EDIT_SYSTEM_CONFIG,
+        hosts_change, hosts_to_publish, is_hosts_file_name, manual_advice, rewrite_hosts,
+        HostsChange, HostsUpdateResult, EDIT_FILE, EDIT_SYSTEM_CONFIG,
     };
 
     const MINE: &str = "# k3dev-ingress[alpha]";
@@ -783,6 +802,32 @@ mod tests {
 
     fn hosts(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn only_a_host_name_gets_into_the_hosts_file() {
+        for name in [
+            "app.alpha.dev",
+            "my-app_1.alpha.dev",
+            "*.alpha.dev",
+            "localhost",
+        ] {
+            assert!(is_hosts_file_name(name), "{name}");
+        }
+        let too_long = "a".repeat(254);
+        for name in [
+            "",
+            "app.alpha.dev other.name",
+            "app.alpha.dev\n10.0.0.1 registry.example",
+            "app.alpha.dev\r",
+            "app.alpha.dev\tother.name",
+            "app.alpha.dev#",
+            "app.alpha.dev/path",
+            "äpp.alpha.dev",
+            too_long.as_str(),
+        ] {
+            assert!(!is_hosts_file_name(name), "{name:?}");
+        }
     }
 
     #[test]
