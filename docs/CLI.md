@@ -30,10 +30,10 @@ See [DESKTOP.md](DESKTOP.md).
 | `k3dev start <cluster>` | Start a cluster from its global config, from any directory. |
 | `k3dev stop` | Stop the running cluster container. |
 | `k3dev restart` | Stop then start the cluster. |
-| `k3dev destroy` | Delete the cluster: k3s container, pod containers, volumes (all PV data), network and kubeconfig entries. Snapshot images are kept, so the next start restores cluster state from a matching snapshot. |
+| `k3dev destroy` | Delete the cluster: k3s container, pod containers, volumes (all PV data), network and kubeconfig entries. Snapshot images are kept, so the next start restores cluster state from a matching snapshot. Exits `1` when a volume cannot be removed: left behind, it would bring the old cluster back on the next start. |
 | `k3dev destroy --all` | Same, plus the snapshot images — the next start creates a fresh cluster. |
 | `k3dev info` | Show cluster metadata (name, version, endpoints). |
-| `k3dev delete-snapshots` | Remove all snapshot images created by k3dev. |
+| `k3dev delete-snapshots` | Remove this cluster's snapshot images. |
 
 ## Health Checks
 
@@ -59,7 +59,7 @@ compares the phases with earlier runs.
 
 | Command | Description |
 |---------|-------------|
-| `k3dev update-hosts` | Sync `/etc/hosts` with ingress entries. Run it without `sudo`: it asks for sudo only to write the file, and prints the lines if that fails or the file is read-only. Exits `1` and leaves the file alone when the cluster cannot be asked. |
+| `k3dev update-hosts` | Sync `/etc/hosts` with ingress entries. Run it without `sudo`: it asks for sudo only to write the file, and prints the lines if that fails or the file is read-only. Exits `1` and leaves the file alone when the cluster cannot be asked. `K3DEV_HOSTS_FILE` names another file for k3dev to keep the entries in, for trying it out without touching the system's. |
 
 ## Pod Operations
 
@@ -118,6 +118,35 @@ k3dev record compare before after
 
 Recordings live in `~/.k3dev/recordings/<cluster>/<id>/` and keep running when
 the terminal, TUI or desktop app that started them closes.
+
+## Packet Capture
+
+Write a pod's or a container's network traffic to a `.pcap` file, for
+Wireshark or `tcpdump -r`. The capture runs in a short-lived sidecar container
+that shares the target's network, so nothing is installed in the pod.
+
+| Command | Description |
+|---------|-------------|
+| `k3dev capture --pod POD [-n NS] [opts]` | Capture a pod's traffic. `--namespace` defaults to `default`. |
+| `k3dev capture --container NAME [opts]` | Capture a Docker container's traffic. |
+
+One of `--pod` and `--container` is required. `Ctrl+C` ends the capture and
+keeps the file.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `--iface IFACE` | `any` | Interface to capture on |
+| `-f, --filter FILTER` | none | BPF filter, e.g. `"port 80 or icmp"` |
+| `-d, --duration DUR` | none | Stop on its own after `30s`, `5m`, `1h` |
+| `--max-bytes SIZE` | none | Stop at this size, e.g. `100M`, `1G` |
+| `--out PATH` | generated | The file to write |
+| `--out-dir DIR` | from the config | Directory for a generated file name |
+| `--image IMAGE` | from the config | Sidecar image |
+| `--open` | off | Open the file in Wireshark when the capture ends |
+
+```bash
+k3dev capture --pod api-7d9f -n shop -f "port 6379" -d 30s
+```
 
 ## Docker Passthrough
 

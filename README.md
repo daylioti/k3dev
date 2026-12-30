@@ -179,7 +179,7 @@ k3dev restart            # Restart the cluster
 k3dev destroy            # Delete the cluster (snapshots kept)
 k3dev destroy --all      # Delete the cluster and its snapshot images
 k3dev info               # Show cluster info
-k3dev delete-snapshots   # Delete all snapshot images
+k3dev delete-snapshots   # Delete the cluster's snapshot images
 
 # Health
 k3dev preflight          # Verify the cluster can start

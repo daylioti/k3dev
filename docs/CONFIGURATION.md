@@ -26,7 +26,9 @@ would act on another cluster.
 ```yaml
 # ---- Kubernetes client -----------------------------------------------------
 cluster:
-  kubeconfig: ""               # path to kubeconfig; empty = ~/.kube/config
+  kubeconfig: ""               # path to kubeconfig; empty = ~/.kube/config.
+                               # The cluster's context is written there on
+                               # start and removed from there on destroy
   context: ""                  # context name;       empty = current-context
 
 # ---- K3s infrastructure (the cluster this tool manages) --------------------
@@ -46,8 +48,8 @@ infrastructure:
                                # Docker host, on all its interfaces
   http_port: 80                # host port the shared router listens on
   https_port: 443
-  additional_ports:            # extra host:container port mappings; none by default
-    - "2345:2345"
+  additional_ports:            # extra "host:container" TCP port mappings; none by
+    - "2345:2345"              # default. Anything else in an entry is an error
     - "8080:8080"
 
   router:                      # shared front router (see "Running several clusters")
@@ -215,6 +217,21 @@ never changes, and which may still point at a context left behind by a deleted
 cluster. Setting `KUBECONFIG` yourself in `hooks.env` overrides this and gives
 up that guarantee. If the pinned kubeconfig is missing, hooks fail without
 being run; `k3dev start` writes it again, also for a running cluster.
+
+`on_cluster_available` hooks run on every start that brings the cluster up. If
+one of them fails, the cluster is left running and the start fails; the next
+`k3dev start` runs them again before it goes on, and a start of a cluster
+whose hooks went through does not.
+
+k3dev stops a start that takes longer than five minutes plus the timeouts of
+all configured hooks, so a hook is never cut short of the time it was given.
+
+A hook is over when its command ends, and its timeout counts until then. A
+process the command leaves running in the background (`kubectl port-forward ... &`)
+is not waited for, and k3dev stops reading its output a moment after the hook
+ends. Send that output somewhere, for example `>/tmp/forward.log 2>&1 &`: a
+process that goes on writing to the hook's output is ended by the system on its
+next write.
 
 `on_snapshot_created` fires only when a snapshot is actually written — after the
 shallow snapshot taken right after a fresh cluster comes up, and after the deep
@@ -456,6 +473,11 @@ reproduces the k3s defaults exactly. Pod networking is namespaced inside each
 container, so overlapping ranges would not break anything, but distinct ones
 keep diagnostics honest and leave room for host routes.
 
+`k3dev destroy` keeps the index reserved for as long as it keeps the cluster's
+snapshot: the snapshot holds these addresses, and only a cluster with the same
+index can start from it. `k3dev destroy --all` and `k3dev delete-snapshots` (for
+a destroyed cluster) give the index back.
+
 An unset `api_port` follows from the index too, so k3dev never guesses one: when
 `~/.k3dev/clusters.json` exists but cannot be read, commands fail, leave the
 file as it is and say how to restore it.
@@ -571,7 +593,7 @@ Volume and kubelet-root names are now per-cluster, which orphans state written
 by older versions. Once, before upgrading:
 
 ```bash
-k3dev delete                       # or: docker volume rm k3s-rancher-data k3s-local-pv-data
+k3dev destroy                      # or: docker volume rm k3s-rancher-data k3s-local-pv-data
 docker rmi $(docker images -q --filter 'reference=k3dev-snapshot-*')
 ```
 
