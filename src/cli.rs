@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::cluster::{
-    ClusterConfig, ClusterManager, HostsUpdateResult, IngressManager, ASKING_FOR_ROOT,
+    hosts_file_path, ClusterConfig, ClusterManager, HostsUpdateResult, IngressManager,
+    PendingHosts, ASKING_FOR_ROOT,
 };
 use crate::config::global::{self, CopyState, GlobalConfig};
 use crate::config::{
@@ -390,7 +391,7 @@ pub async fn run_cli_action(
     let _ = crate::logging::init_logging(&config.logging, &config.infrastructure.cluster_name);
 
     let refresh_config = RefreshConfig::default();
-    let timeout = refresh_config.cluster_operation_timeout;
+    let timeout = cluster_config.operation_limit(refresh_config.cluster_operation_timeout);
 
     let (output_tx, mut output_rx) = mpsc::channel::<OutputLine>(100);
 
@@ -845,14 +846,27 @@ async fn sync_hosts(
 
 /// Write /etc/hosts as root. Only the write runs under sudo: k3dev itself would
 /// find root's kubeconfig and configuration there instead of the user's.
-pub(crate) async fn write_hosts_with_sudo(content: &str) -> Result<()> {
+pub(crate) async fn write_hosts_with_sudo(pending: &PendingHosts) -> Result<()> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
+
+    const PROMPT: &str = "Password to update /etc/hosts: ";
+
+    // The password first, and what to write only once it is there: the file
+    // may change for as long as the question stands.
+    let asked = tokio::process::Command::new("sudo")
+        .args(["-p", PROMPT, "-v"])
+        .status()
+        .await
+        .context("Failed to run sudo")?;
+    anyhow::ensure!(asked.success(), "sudo did not write /etc/hosts");
+    let content = pending.content().await?;
 
     // No intermediate file that another local user could swap. sudo asks for
     // the password on the terminal, not on stdin.
     let mut child = tokio::process::Command::new("sudo")
-        .args(["-p", "Password to update /etc/hosts: ", "tee", "/etc/hosts"])
+        .args(["-p", PROMPT, "tee"])
+        .arg(hosts_file_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -945,7 +959,10 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
         match k8s_client.list_namespaces().await {
             Ok(ns) => ns,
             Err(e) => {
-                eprintln!("\x1b[31mFailed to list namespaces: {}\x1b[0m", e);
+                eprintln!(
+                    "\x1b[31mFailed to list namespaces: {}\x1b[0m",
+                    crate::k8s::error_text(&e)
+                );
                 return Ok(1);
             }
         }
@@ -953,10 +970,10 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
 
     // Print header
     println!(
-        "\x1b[1m{:<40} {:<16} {:<10} {:<8} {:<16}\x1b[0m",
+        "\x1b[1m{:<40} {:<16} {:<18} {:<8} {:<16}\x1b[0m",
         "NAME", "NAMESPACE", "STATUS", "READY", "IP"
     );
-    println!("{}", "-".repeat(90));
+    println!("{}", "-".repeat(98));
 
     let mut total = 0;
     let mut failed = false;
@@ -967,15 +984,17 @@ pub async fn run_cli_pods(config_path: Option<&str>, namespace: Option<&str>) ->
                     total += 1;
                     let status_color = match pod.status.as_str() {
                         "Running" => "\x1b[32m",
-                        "Succeeded" => "\x1b[36m",
-                        "Pending" | "ContainerCreating" => "\x1b[33m",
+                        "Succeeded" | "Completed" => "\x1b[36m",
+                        "Pending" | "ContainerCreating" | "PodInitializing" | "Terminating" => {
+                            "\x1b[33m"
+                        }
                         _ => "\x1b[31m",
                     };
                     let ready_str = if pod.ready { "Yes" } else { "No" };
                     let ready_color = if pod.ready { "\x1b[32m" } else { "\x1b[33m" };
 
                     println!(
-                        "{:<40} {:<16} {}{:<10}\x1b[0m {}{:<8}\x1b[0m {:<16}",
+                        "{:<40} {:<16} {}{:<18}\x1b[0m {}{:<8}\x1b[0m {:<16}",
                         pod.name,
                         pod.namespace,
                         status_color,
@@ -1042,7 +1061,10 @@ pub async fn run_cli_logs(
                 Ok(0)
             }
             Err(e) => {
-                eprintln!("\x1b[31mFailed to get logs: {}\x1b[0m", e);
+                eprintln!(
+                    "\x1b[31mFailed to get logs: {}\x1b[0m",
+                    crate::k8s::error_text(&e)
+                );
                 Ok(1)
             }
         }
@@ -1070,7 +1092,10 @@ pub async fn run_cli_describe(
             Ok(0)
         }
         Err(e) => {
-            eprintln!("\x1b[31mFailed to describe pod: {}\x1b[0m", e);
+            eprintln!(
+                "\x1b[31mFailed to describe pod: {}\x1b[0m",
+                crate::k8s::error_text(&e)
+            );
             Ok(1)
         }
     }
@@ -1102,7 +1127,10 @@ pub async fn run_cli_delete_pod(
             Ok(0)
         }
         Err(e) => {
-            eprintln!("\x1b[31m✗ Failed to delete pod: {}\x1b[0m", e);
+            eprintln!(
+                "\x1b[31m✗ Failed to delete pod: {}\x1b[0m",
+                crate::k8s::error_text(&e)
+            );
             Ok(1)
         }
     }
@@ -1137,7 +1165,10 @@ pub async fn run_cli_restart_pod(
             Ok(0)
         }
         Err(e) => {
-            eprintln!("\x1b[31m✗ Failed to restart pod: {}\x1b[0m", e);
+            eprintln!(
+                "\x1b[31m✗ Failed to restart pod: {}\x1b[0m",
+                crate::k8s::error_text(&e)
+            );
             Ok(1)
         }
     }
@@ -1171,7 +1202,10 @@ pub async fn run_cli_exec(
             }
         }
         Err(e) => {
-            eprintln!("\x1b[31mPod not found: {}\x1b[0m", e);
+            eprintln!(
+                "\x1b[31mPod not found: {}\x1b[0m",
+                crate::k8s::error_text(&e)
+            );
             return Ok(1);
         }
     }

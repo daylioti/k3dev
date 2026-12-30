@@ -24,6 +24,17 @@ static PATH_PREFIX_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"PathPrefix\(`([^`]+)`\)").expect("Invalid PATH_PREFIX_REGEX pattern")
 });
 
+/// What [`KubeOps::set_readiness_probe_timing`] found or did
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeTiming {
+    /// The deployment, the container or its probe does not exist (yet)
+    NoProbe,
+    /// The values were set already
+    AlreadySet,
+    /// The values were set now, which replaces the deployment's pods
+    Changed,
+}
+
 /// Lazy-initialized Kubernetes client
 /// Creates connection on first use, handles cases where cluster isn't ready yet
 pub struct KubeOps {
@@ -100,6 +111,93 @@ impl KubeOps {
         Ok(deploy.status.and_then(|s| s.ready_replicas).unwrap_or(0))
     }
 
+    /// Wait until a rollout of the deployment is over: every pod is of the
+    /// current revision and available, and none of an earlier one is left.
+    /// Returns whether that was reached in time.
+    ///
+    /// Only meaningful while the kubelet reports: right after a restart the
+    /// API still shows the state from before.
+    pub async fn wait_for_rollout(
+        &mut self,
+        name: &str,
+        namespace: &str,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let client = self.client().await?;
+        let deployments: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Ok(deploy) = deployments.get(name).await {
+                let wanted = deploy.spec.replicas.unwrap_or(1);
+                let generation = deploy.metadata.generation.unwrap_or(0);
+                let status = deploy.status.unwrap_or_default();
+                let settled = status.observed_generation.unwrap_or(0) >= generation
+                    && status.updated_replicas.unwrap_or(0) == wanted
+                    && status.replicas.unwrap_or(0) == wanted
+                    && status.available_replicas.unwrap_or(0) == wanted;
+                if settled {
+                    return Ok(true);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Have a container's readiness probed from its start, every
+    /// `period_seconds`, and found unready after `failure_threshold` failures
+    /// in a row.
+    ///
+    /// Changes nothing, and so starts no rollout, where the values are set.
+    pub async fn set_readiness_probe_timing(
+        &mut self,
+        name: &str,
+        namespace: &str,
+        container: &str,
+        period_seconds: i32,
+        failure_threshold: i32,
+    ) -> Result<ProbeTiming> {
+        let client = self.client().await?;
+        let deployments: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+        let Some(deploy) = deployments.get_opt(name).await? else {
+            return Ok(ProbeTiming::NoProbe);
+        };
+        let probe = deploy
+            .spec
+            .template
+            .spec
+            .iter()
+            .flat_map(|pod| pod.containers.iter())
+            .find(|c| c.name == container)
+            .and_then(|c| c.readiness_probe.as_ref());
+        let Some(probe) = probe else {
+            return Ok(ProbeTiming::NoProbe);
+        };
+        if probe.period_seconds == Some(period_seconds)
+            && probe.failure_threshold == Some(failure_threshold)
+            && probe.initial_delay_seconds.unwrap_or(0) == 0
+        {
+            return Ok(ProbeTiming::AlreadySet);
+        }
+
+        let patch = serde_json::json!({
+            "spec": { "template": { "spec": { "containers": [{
+                "name": container,
+                "readinessProbe": {
+                    "initialDelaySeconds": 0,
+                    "periodSeconds": period_seconds,
+                    "failureThreshold": failure_threshold,
+                },
+            }]}}}
+        });
+        deployments
+            .patch(name, &PatchParams::default(), &Patch::Strategic(&patch))
+            .await?;
+        Ok(ProbeTiming::Changed)
+    }
+
     /// Wait for deployment to have at least one ready replica
     pub async fn wait_for_deployment_ready(
         &mut self,
@@ -118,9 +216,52 @@ impl KubeOps {
         Ok(false)
     }
 
+    /// Whether a pod of `selector` is ready with containers started no
+    /// earlier than `since`.
+    ///
+    /// For a node that has just been started again: until its kubelet reports,
+    /// the API shows the pods as they were, ready, with containers that are
+    /// gone. A pod can answer before that report, and when the report comes it
+    /// first says not ready, which takes the pod out of its Service for a
+    /// moment.
+    pub async fn pod_ready_since(
+        &mut self,
+        namespace: &str,
+        selector: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool> {
+        let client = self.client().await?;
+        let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+        let list = pods.list(&ListParams::default().labels(selector)).await?;
+        // The API keeps whole seconds
+        let since = since.timestamp();
+        Ok(list.items.iter().any(|pod| {
+            let Some(status) = pod.status.as_ref() else {
+                return false;
+            };
+            let ready = status
+                .conditions
+                .iter()
+                .flatten()
+                .any(|c| c.type_ == "Ready" && c.status == "True");
+            let containers = status.container_statuses.as_deref().unwrap_or_default();
+            ready
+                && pod.metadata.deletion_timestamp.is_none()
+                && !containers.is_empty()
+                && containers.iter().all(|container| {
+                    container
+                        .state
+                        .as_ref()
+                        .and_then(|state| state.running.as_ref())
+                        .and_then(|running| running.started_at.as_ref())
+                        .is_some_and(|at| at.0.as_second() >= since)
+                })
+        }))
+    }
+
     // ==================== Secret Operations ====================
 
-    /// Create a TLS secret
+    /// Create a TLS secret, or bring the one of that name up to date
     pub async fn create_tls_secret(
         &mut self,
         name: &str,
@@ -130,9 +271,6 @@ impl KubeOps {
     ) -> Result<()> {
         let client = self.client().await?;
         let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
-
-        let _ = secrets.delete(name, &Default::default()).await;
-        sleep(Duration::from_millis(500)).await;
 
         let mut data = BTreeMap::new();
         data.insert("tls.crt".to_string(), ByteString(cert_data));
@@ -149,7 +287,15 @@ impl KubeOps {
             ..Default::default()
         };
 
-        secrets.create(&PostParams::default(), &secret).await?;
+        // In one request, new or not: deleted first, the secret would be gone
+        // for a moment under a Traefik that serves with it
+        secrets
+            .patch(
+                name,
+                &PatchParams::apply("k3dev").force(),
+                &Patch::Apply(&secret),
+            )
+            .await?;
         Ok(())
     }
 
@@ -693,25 +839,16 @@ impl KubeOps {
     /// Remove cluster, context, and user entries from kubeconfig
     /// This replaces `kubectl config delete-cluster/context/user`
     pub async fn cleanup_kubeconfig_entries(
-        cluster_name: &str,
-        context_name: &str,
-        user_name: &str,
+        kubeconfig_path: &std::path::Path,
+        name: &str,
     ) -> Result<()> {
-        let kubeconfig_path = dirs::home_dir()
-            .ok_or_else(|| anyhow!("Cannot find home directory"))?
-            .join(".kube")
-            .join("config");
-
         if !kubeconfig_path.exists() {
             return Ok(());
         }
 
-        let (cluster_name, context_name, user_name) = (
-            cluster_name.to_string(),
-            context_name.to_string(),
-            user_name.to_string(),
-        );
-        Self::update_kubeconfig(&kubeconfig_path, move |kubeconfig| {
+        let (cluster_name, context_name, user_name) =
+            (name.to_string(), name.to_string(), name.to_string());
+        Self::update_kubeconfig(kubeconfig_path, move |kubeconfig| {
             kubeconfig.clusters.retain(|c| c.name != cluster_name);
             kubeconfig.contexts.retain(|c| c.name != context_name);
             kubeconfig.auth_infos.retain(|a| a.name != user_name);

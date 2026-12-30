@@ -165,6 +165,45 @@ pub fn reserve_index(cluster_name: &str, index: u16) -> Result<u16> {
     Ok(index)
 }
 
+/// Record the index of every cluster that exists, as `found` in its container.
+///
+/// A registry can be without them: written by a k3dev that kept none, or lost.
+/// The next cluster would then be given an index that is taken, and with it
+/// the networks and the API port of a cluster that is there. A cluster
+/// recorded on such an index without a container of its own is moved off it.
+pub fn adopt_existing(found: &BTreeMap<String, u16>) -> Result<()> {
+    adopt_existing_in(&registry_path(), found)
+}
+
+fn adopt_existing_in(path: &Path, found: &BTreeMap<String, u16>) -> Result<()> {
+    if found.is_empty() {
+        return Ok(());
+    }
+    let _lock = lock_file(path);
+    let mut map = load(path)?;
+    let before = map.clone();
+
+    for (cluster, index) in found {
+        map.insert(cluster.clone(), *index);
+    }
+    let displaced: Vec<String> = map
+        .iter()
+        .filter(|(cluster, index)| {
+            !found.contains_key(*cluster) && found.values().any(|taken| taken == *index)
+        })
+        .map(|(cluster, _)| cluster.clone())
+        .collect();
+    for cluster in displaced {
+        let used: Vec<u16> = map.values().copied().collect();
+        map.insert(cluster, lowest_free(&used));
+    }
+
+    if map != before {
+        write_state(path, &map)?;
+    }
+    Ok(())
+}
+
 /// Every known cluster name → index reservation.
 pub fn all() -> Result<BTreeMap<String, u16>> {
     load(&registry_path())
@@ -268,6 +307,27 @@ mod tests {
             1
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_cluster_that_exists_keeps_its_index_and_one_that_does_not_makes_way() {
+        let path = temp_registry("adopt");
+        // "new" was given the lowest free index of a registry that had lost
+        // "old", whose container still runs on it
+        resolve_index_in(&path, "new").unwrap();
+        resolve_index_in(&path, "other").unwrap();
+        let found = BTreeMap::from([("old".to_string(), 0)]);
+        adopt_existing_in(&path, &found).unwrap();
+
+        let map = load(&path).unwrap();
+        assert_eq!(map["old"], 0);
+        assert_eq!(map["other"], 1);
+        assert_eq!(map["new"], 2);
+
+        // Nothing to do the second time
+        adopt_existing_in(&path, &found).unwrap();
+        assert_eq!(load(&path).unwrap(), map);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

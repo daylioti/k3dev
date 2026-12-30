@@ -280,7 +280,9 @@ impl App {
         let cancel_token = CancellationToken::new();
         self.cancel_token = Some(cancel_token.clone());
 
-        let timeout_duration = self.refresh_config.cluster_operation_timeout;
+        let timeout_duration = self
+            .cluster_config
+            .operation_limit(self.refresh_config.cluster_operation_timeout);
         let (ctx, tx) = CommandContext::new(self.message_tx.clone(), timeout_duration);
 
         let cluster_config = Arc::clone(&self.cluster_config);

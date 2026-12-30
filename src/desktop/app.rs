@@ -1304,7 +1304,7 @@ impl Workspace {
 
     fn run_cluster_action(&mut self, action: ClusterAction, cx: &mut Context<Self>) {
         let config = Arc::clone(&self.cluster);
-        let timeout = self.refresh.cluster_operation_timeout;
+        let timeout = config.operation_limit(self.refresh.cluster_operation_timeout);
         let title = format!("Cluster {}", action.as_str());
         self.start_op(title, cx, move |tx, cancel| {
             backend::cluster_action(config, action, tx, cancel, timeout)

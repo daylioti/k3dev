@@ -119,7 +119,7 @@ impl PodDetailPanel {
             volume_entries: Vec::new(),
             shell_view: None,
             capture: CaptureTabState::default(),
-            scroll_offsets: [0; 6],
+            scroll_offsets: Self::initial_scroll(),
             loading: [false; 6],
             shell_interactive: false,
         }
@@ -141,7 +141,7 @@ impl PodDetailPanel {
         if !self.capture.running {
             self.capture = CaptureTabState::default();
         }
-        self.scroll_offsets = [0; 6];
+        self.scroll_offsets = Self::initial_scroll();
         self.loading = [false; 6];
         self.shell_interactive = false;
     }
@@ -157,7 +157,7 @@ impl PodDetailPanel {
         self.volume_entries.clear();
         self.shell_view = None;
         self.capture = CaptureTabState::default();
-        self.scroll_offsets = [0; 6];
+        self.scroll_offsets = Self::initial_scroll();
         self.loading = [false; 6];
         self.shell_interactive = false;
     }
@@ -204,13 +204,25 @@ impl PodDetailPanel {
         &self.namespace
     }
 
-    /// Set log content, clear loading flag, and auto-scroll to bottom
+    /// Scroll offset that keeps a tab at its end, whatever its length:
+    /// `render()` clamps it to the last full page.
+    const FOLLOW_END: usize = usize::MAX;
+
+    /// Every tab at its top, but the logs, which start at their end
+    fn initial_scroll() -> [usize; 6] {
+        let mut offsets = [0; 6];
+        offsets[DetailTab::Logs.index()] = Self::FOLLOW_END;
+        offsets
+    }
+
+    /// Set log content and clear loading flag.
+    ///
+    /// The logs are fetched again every few seconds. They stay at their end
+    /// while that is where they are, and stay put once scrolled up: moving to
+    /// the end on every fetch would take the line being read away.
     pub fn set_logs(&mut self, lines: Vec<String>) {
         self.logs_lines = lines;
         self.loading[DetailTab::Logs.index()] = false;
-        // Auto-scroll to bottom so the latest logs are visible;
-        // render() clamps this to the actual max scroll offset.
-        self.scroll_offsets[DetailTab::Logs.index()] = usize::MAX;
     }
 
     /// Set describe content and clear loading flag
@@ -344,9 +356,12 @@ impl PodDetailPanel {
     }
 
     /// Scroll current tab content up by one line
-    pub fn scroll_up(&mut self) {
+    pub fn scroll_up(&mut self, visible_height: usize) {
         let idx = self.active_tab.index();
-        self.scroll_offsets[idx] = self.scroll_offsets[idx].saturating_sub(1);
+        // From where the content shows, which for logs at their end is not
+        // what the offset says
+        let max_scroll = self.content_line_count().saturating_sub(visible_height);
+        self.scroll_offsets[idx] = self.scroll_offsets[idx].min(max_scroll).saturating_sub(1);
     }
 
     /// Scroll current tab content down, bounded by visible height
@@ -356,6 +371,10 @@ impl PodDetailPanel {
         let max_scroll = total.saturating_sub(visible_height);
         if self.scroll_offsets[idx] < max_scroll {
             self.scroll_offsets[idx] += 1;
+        }
+        // Back at the end, the logs follow it again
+        if self.active_tab == DetailTab::Logs && self.scroll_offsets[idx] >= max_scroll {
+            self.scroll_offsets[idx] = Self::FOLLOW_END;
         }
     }
 
@@ -822,6 +841,41 @@ fn format_elapsed(duration: &chrono::Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn logs_panel(lines: usize) -> PodDetailPanel {
+        let mut panel = PodDetailPanel::with_theme(Theme::default());
+        panel.open("web-0".into(), "default".into(), DetailTab::Logs);
+        panel.set_logs((0..lines).map(|i| format!("line {}", i)).collect());
+        panel
+    }
+
+    fn logs_offset(panel: &PodDetailPanel, visible: usize) -> usize {
+        let max_scroll = panel.logs_lines.len().saturating_sub(visible);
+        panel.scroll_offsets[DetailTab::Logs.index()].min(max_scroll)
+    }
+
+    #[test]
+    fn logs_open_at_their_end_and_scroll_up_from_there() {
+        let mut panel = logs_panel(100);
+        assert_eq!(logs_offset(&panel, 20), 80);
+        panel.scroll_up(20);
+        panel.scroll_up(20);
+        assert_eq!(logs_offset(&panel, 20), 78);
+    }
+
+    /// The logs are fetched again every few seconds
+    #[test]
+    fn fetched_logs_stay_where_they_were_scrolled_to() {
+        let mut panel = logs_panel(100);
+        panel.scroll_up(20);
+        panel.set_logs((0..100).map(|i| format!("line {}", i)).collect());
+        assert_eq!(logs_offset(&panel, 20), 79);
+
+        // Back at the end, they follow it again
+        panel.scroll_down(20);
+        panel.set_logs((0..150).map(|i| format!("line {}", i)).collect());
+        assert_eq!(logs_offset(&panel, 20), 130);
+    }
 
     #[test]
     fn the_volumes_tab_leaves_out_claims_of_a_pod_of_that_name_elsewhere() {

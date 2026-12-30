@@ -15,8 +15,6 @@ use super::K3sManager;
 use crate::cluster::config::ClusterConfig;
 use crate::cluster::docker::{name_port_settings, ContainerRunConfig, DockerManager};
 use crate::cluster::platform::{docker_host_tcp_url, PlatformInfo};
-use crate::config::HookEvent;
-use crate::hooks::HookExecutor;
 use crate::ui::components::OutputLine;
 
 impl K3sManager {
@@ -481,17 +479,7 @@ impl K3sManager {
             self.wait_for_cluster_ready(output_tx).await?;
         }
 
-        // Execute on_cluster_available hooks
-        if self.config.hooks.has_hooks() {
-            let hook_executor = HookExecutor::new(
-                self.config.hooks.clone(),
-                self.config.pinned_kubeconfig(),
-                self.config.context_name(),
-            );
-            hook_executor
-                .execute_hooks(HookEvent::OnClusterAvailable, output_tx.clone())
-                .await?;
-        }
+        self.run_cluster_available_hooks(output_tx).await?;
 
         let _ = output_tx
             .send(OutputLine::success("K3s cluster started from snapshot!"))
@@ -514,11 +502,7 @@ impl K3sManager {
         // one ("one" vs "one-two").
         let snapshots = docker.list_images_by_pattern(prefix, cluster).await?;
 
-        if snapshots.is_empty() {
-            return Ok(());
-        }
-
-        let mut removed_count = 0;
+        let mut removed_count = docker.remove_unnamed_snapshots(cluster).await;
         for snapshot in snapshots {
             if snapshot.starts_with(current_snapshot) {
                 continue;
@@ -569,16 +553,17 @@ impl K3sManager {
             .list_images_by_pattern(&self.config.snapshot_prefix(), &self.config.cluster_name)
             .await?;
 
-        if snapshots.is_empty() {
-            return Ok(());
+        if !snapshots.is_empty() {
+            let _ = output_tx
+                .send(OutputLine::info("Removing snapshot images..."))
+                .await;
         }
 
-        let _ = output_tx
-            .send(OutputLine::info("Removing snapshot images..."))
-            .await;
-
         let mut failures = Vec::new();
-        let mut removed_count = 0;
+        let mut removed_count = self
+            .docker
+            .remove_unnamed_snapshots(&self.config.cluster_name)
+            .await;
         for snapshot in snapshots {
             match self.docker.remove_image(&snapshot).await {
                 Ok(()) => {
@@ -603,6 +588,15 @@ impl K3sManager {
 
         if !failures.is_empty() {
             anyhow::bail!("{}", failures.join("; "));
+        }
+
+        // Kept for the snapshots of a destroyed cluster, which are gone now
+        if !self
+            .docker
+            .container_exists(&self.config.container_name)
+            .await
+        {
+            crate::cluster::registry::release_index(&self.config.cluster_name);
         }
         Ok(())
     }

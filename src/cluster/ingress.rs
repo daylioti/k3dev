@@ -11,8 +11,21 @@ use super::kube_ops::KubeOps;
 use super::platform::PlatformInfo;
 use crate::ui::components::OutputLine;
 
+/// Names another file to keep the ingress hosts in than the system's hosts
+/// file: one that needs no root, for trying k3dev out without touching the
+/// system's.
+pub const HOSTS_FILE_ENV: &str = "K3DEV_HOSTS_FILE";
+
+/// The hosts file k3dev maintains
+pub fn hosts_file_path() -> PathBuf {
+    match std::env::var_os(HOSTS_FILE_ENV).filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => system_hosts_file_path(),
+    }
+}
+
 /// Get the platform-appropriate hosts file path
-fn hosts_file_path() -> PathBuf {
+fn system_hosts_file_path() -> PathBuf {
     #[cfg(windows)]
     {
         // Windows: C:\Windows\System32\drivers\etc\hosts
@@ -165,9 +178,10 @@ impl IngressHealthChecker {
     async fn check_endpoint(
         client: &reqwest::Client,
         host: &str,
+        http_port: u16,
         path: &str,
     ) -> IngressHealthStatus {
-        let url = format!("http://{}{}", host, path);
+        let url = endpoint_url(host, http_port, path);
         match client.get(&url).send().await {
             Ok(resp) => match resp.status().as_u16() {
                 200..=299 => IngressHealthStatus::Healthy,
@@ -178,9 +192,13 @@ impl IngressHealthChecker {
         }
     }
 
-    /// Check health of multiple endpoints in parallel
+    /// Check health of multiple endpoints in parallel, on the host port the
+    /// cluster's HTTP is served at (`infrastructure.http_port`).
     /// Key format: "host|path" (e.g., "example.com|/api")
-    pub async fn check_endpoints(entries: &[IngressEntry]) -> HashMap<String, IngressHealthStatus> {
+    pub async fn check_endpoints(
+        entries: &[IngressEntry],
+        http_port: u16,
+    ) -> HashMap<String, IngressHealthStatus> {
         let mut results = HashMap::new();
 
         // Build list of all host+path combinations
@@ -212,7 +230,7 @@ impl IngressHealthChecker {
         let futures: Vec<_> = endpoints
             .into_iter()
             .map(|(host, path)| async move {
-                let status = Self::check_endpoint(client, &host, &path).await;
+                let status = Self::check_endpoint(client, &host, http_port, &path).await;
                 let key = format!("{}|{}", host, path);
                 (key, status)
             })
@@ -228,8 +246,49 @@ impl IngressHealthChecker {
     }
 }
 
+/// Where a browser on this machine finds an ingress path. The port is left
+/// out when it is HTTP's own, as it is in the address bar.
+fn endpoint_url(host: &str, http_port: u16, path: &str) -> String {
+    if http_port == 80 {
+        format!("http://{}{}", host, path)
+    } else {
+        format!("http://{}:{}{}", host, http_port, path)
+    }
+}
+
 /// What a caller about to ask for root to write /etc/hosts says
 pub const ASKING_FOR_ROOT: &str = "Requesting elevated privileges to update /etc/hosts...";
+
+/// A cluster's hosts, still to be written to /etc/hosts by someone who may.
+///
+/// Not the file's new content: asking for the right to write takes as long as
+/// a person takes to answer, and another cluster may write its own lines
+/// meanwhile. They would be lost to content worked out before the question.
+#[derive(Debug, Clone)]
+pub struct PendingHosts {
+    marker: String,
+    target_ip: String,
+    hosts: Vec<String>,
+}
+
+impl PendingHosts {
+    /// What the file has to hold, going by what it holds now
+    pub async fn content(&self) -> Result<String> {
+        let current = read_hosts_file(&hosts_file_path()).await?;
+        Ok(rewrite_hosts(&current, &self.marker, &self.target_ip, &self.hosts).0)
+    }
+}
+
+/// The hosts file as it is. Only a missing file counts as empty: a rewrite
+/// keeps every line it read, so treating an unreadable file as empty would
+/// replace it with one cluster's lines alone.
+async fn read_hosts_file(path: &std::path::Path) -> Result<String> {
+    match fs::read_to_string(path).await {
+        Ok(content) => Ok(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("Failed to read {}", path.display()))),
+    }
+}
 
 /// Result of an /etc/hosts update attempt. Reporting it is up to the caller.
 pub enum HostsUpdateResult {
@@ -240,7 +299,7 @@ pub enum HostsUpdateResult {
     /// Needs elevated privileges — contains the full file content to write, and
     /// what to do by hand instead, line by line
     NeedsSudo {
-        content: String,
+        content: PendingHosts,
         count: usize,
         advice: Vec<String>,
     },
@@ -573,18 +632,8 @@ impl IngressManager {
         hosts: Vec<String>,
         output_tx: Option<mpsc::Sender<OutputLine>>,
     ) -> Result<HostsUpdateResult> {
-        // Read current /etc/hosts. Only a missing file counts as empty: the
-        // rewrite keeps every line it read, so treating an unreadable file as
-        // empty would replace it with this cluster's lines alone.
         let hosts_path = hosts_file_path();
-        let current_content = match fs::read_to_string(&hosts_path).await {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                return Err(anyhow::Error::new(e)
-                    .context(format!("Failed to read {}", hosts_path.display())))
-            }
-        };
+        let current_content = read_hosts_file(&hosts_path).await?;
 
         let (final_content, new_entries) = rewrite_hosts(
             &current_content,
@@ -663,7 +712,11 @@ impl IngressManager {
 
         // Needs elevated privileges — caller must handle this
         Ok(HostsUpdateResult::NeedsSudo {
-            content: final_content,
+            content: PendingHosts {
+                marker: self.hosts_marker.clone(),
+                target_ip: self.target_ip.clone(),
+                hosts: hosts.clone(),
+            },
             count: hosts.len(),
             advice: manual_advice(
                 &current_content,
@@ -711,6 +764,15 @@ impl IngressManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn health_is_asked_on_the_port_the_cluster_is_served_at() {
+        assert_eq!(super::endpoint_url("app.test", 80, "/"), "http://app.test/");
+        assert_eq!(
+            super::endpoint_url("app.test", 8080, "/api"),
+            "http://app.test:8080/api"
+        );
+    }
+
     use super::{
         hosts_change, hosts_to_publish, manual_advice, rewrite_hosts, HostsChange,
         HostsUpdateResult, EDIT_FILE, EDIT_SYSTEM_CONFIG,
@@ -737,7 +799,11 @@ mod tests {
         }
         let advice = vec!["Remove these:".to_string(), "  line".to_string()];
         assert!(report(HostsUpdateResult::NeedsSudo {
-            content: String::new(),
+            content: super::PendingHosts {
+                marker: "# k3dev-ingress[alpha]".to_string(),
+                target_ip: "127.0.0.1".to_string(),
+                hosts: Vec::new(),
+            },
             count: 1,
             advice: advice.clone(),
         })

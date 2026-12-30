@@ -19,8 +19,8 @@ pub use config::ClusterConfig;
 pub use docker::ContainerRunConfig;
 pub use docker::{ContainerPullProgress, ContainerStats, DockerManager, PullPhase};
 pub use ingress::{
-    HostsUpdateResult, IngressEntry, IngressHealthChecker, IngressHealthStatus, IngressManager,
-    ASKING_FOR_ROOT,
+    hosts_file_path, HostsUpdateResult, IngressEntry, IngressHealthChecker, IngressHealthStatus,
+    IngressManager, PendingHosts, ASKING_FOR_ROOT,
 };
 pub(crate) use k3s::ensure_agent;
 pub use k3s::{ClusterStatus, K3sManager};
@@ -142,6 +142,45 @@ impl ClusterManager {
         Ok(())
     }
 
+    /// Refuse to bring this cluster up on the index of another one that
+    /// exists: they would share their networks and their API port.
+    ///
+    /// The registry is what keeps indexes apart, and it does not always know
+    /// every cluster. Whatever exists is recorded here; a cluster that was
+    /// given the index of one of them gets another, which its configuration,
+    /// built before, does not hold yet.
+    ///
+    /// Returns whether this cluster exists with another index than its
+    /// configuration holds: the container's is the one it runs with.
+    async fn keep_clear_of_existing_clusters(&self) -> Result<bool> {
+        let Some(k3s) = &self.k3s else {
+            return Ok(false);
+        };
+        let existing = k3s.docker.cluster_indexes().await;
+        registry::adopt_existing(&existing)?;
+
+        let name = &self.config.cluster_name;
+        let index = self.config.cluster_index;
+        if let Some(own) = existing.get(name) {
+            // If another cluster is on the same index, both are there
+            // already; what collides is reported where it does
+            return Ok(*own != index);
+        }
+        let Some((other, _)) = existing.iter().find(|(_, taken)| **taken == index) else {
+            return Ok(false);
+        };
+        anyhow::bail!(
+            "Cluster '{}' already uses cluster index {}, which '{}' was about to take. '{}' has \
+             been given index {} instead: start it again. If its configuration sets \
+             `cluster_index`, change it there",
+            other,
+            index,
+            name,
+            name,
+            registry::lookup_index(name)?
+        );
+    }
+
     /// Start the cluster and all services.
     ///
     /// Returns once the cluster is usable, with Traefik still being deployed.
@@ -150,8 +189,10 @@ impl ClusterManager {
         self.connect().await?;
         self.services = Services::default();
         // An interactive app keeps its config over a destroy, which gave the
-        // index back
-        registry::reserve_index(&self.config.cluster_name, self.config.cluster_index)?;
+        // index back. Not over the index its container was created with.
+        if !self.keep_clear_of_existing_clusters().await? {
+            registry::reserve_index(&self.config.cluster_name, self.config.cluster_index)?;
+        }
 
         // Start k3s cluster (core components only)
         let k3s = self
@@ -240,6 +281,9 @@ impl ClusterManager {
 
             // Create deep snapshot after all services are deployed
             if needs_deep_snapshot {
+                TraefikManager::new(Arc::clone(&config))
+                    .settle_for_snapshot()
+                    .await;
                 match DockerManager::new(socket_path) {
                     Ok(docker) => {
                         let docker_root = docker.get_docker_root_dir().await;
@@ -319,15 +363,15 @@ impl ClusterManager {
         self.connect().await?;
         if let Some(k3s) = &self.k3s {
             // Drop the router entry first so it stops advertising a backend that
-            // is about to disappear; `start` re-registers it.
-            if self.config.use_router {
-                if let Err(e) = self
-                    .router
-                    .release(&k3s.docker, &self.config, &output_tx)
-                    .await
-                {
-                    tracing::warn!(error = %e, "Router release failed");
-                }
+            // is about to disappear; `start` re-registers it. Whatever the
+            // config says now: the cluster may have been started with the
+            // router and `router.enabled` turned off since.
+            if let Err(e) = self
+                .router
+                .release(&k3s.docker, &self.config, &output_tx)
+                .await
+            {
+                tracing::warn!(error = %e, "Router release failed");
             }
             k3s.stop(output_tx).await?;
             docker_relay::remove_if_idle(&k3s.docker).await;
@@ -357,14 +401,14 @@ impl ClusterManager {
         if let Some(k3s) = &self.k3s {
             // Must detach the router before k3s::delete removes the network,
             // otherwise `remove_network` fails with "has active endpoints".
-            if self.config.use_router {
-                if let Err(e) = self
-                    .router
-                    .release(&k3s.docker, &self.config, &output_tx)
-                    .await
-                {
-                    tracing::warn!(error = %e, "Router release failed");
-                }
+            // Also for a cluster whose config has the router turned off: it
+            // may have been started while it was on.
+            if let Err(e) = self
+                .router
+                .release(&k3s.docker, &self.config, &output_tx)
+                .await
+            {
+                tracing::warn!(error = %e, "Router release failed");
             }
             k3s.delete(output_tx.clone(), delete_snapshots).await?;
             docker_relay::remove_if_idle(&k3s.docker).await;

@@ -26,7 +26,7 @@ use crate::cluster::{
 };
 use crate::commands::check_visible;
 use crate::config::{Config, ConfigLoader, ExecConfig, ExecutionTarget, VisibleCheck};
-use crate::k8s::{K8sClient, PodExecutor};
+use crate::k8s::{pod_status, K8sClient, PodExecutor};
 use crate::ui::components::{ClusterAction, OutputLine};
 
 /// A loaded k3dev config, resolved the same way the TUI and CLI resolve it.
@@ -271,69 +271,6 @@ fn pod_row(pod: &Pod) -> PodRow {
     }
 }
 
-/// The status kubectl prints: a stuck container's reason wins over the phase,
-/// since "Running" says nothing about a container in CrashLoopBackOff.
-fn pod_status(pod: &Pod) -> String {
-    if pod.metadata.deletion_timestamp.is_some() {
-        return "Terminating".to_string();
-    }
-    let Some(status) = pod.status.as_ref() else {
-        return "Unknown".to_string();
-    };
-
-    let init_total = pod
-        .spec
-        .as_ref()
-        .and_then(|s| s.init_containers.as_ref())
-        .map(Vec::len)
-        .unwrap_or(0);
-    for (i, cs) in status
-        .init_container_statuses
-        .as_deref()
-        .unwrap_or_default()
-        .iter()
-        .enumerate()
-    {
-        let state = cs.state.as_ref();
-        if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
-            if t.exit_code == 0 {
-                continue;
-            }
-            return format!(
-                "Init:{}",
-                t.reason.clone().unwrap_or_else(|| "Error".into())
-            );
-        }
-        if let Some(w) = state.and_then(|s| s.waiting.as_ref()) {
-            if let Some(reason) = w.reason.as_ref().filter(|r| *r != "PodInitializing") {
-                return format!("Init:{}", reason);
-            }
-        }
-        return format!("Init:{}/{}", i, init_total);
-    }
-
-    let mut reason = status
-        .reason
-        .clone()
-        .or_else(|| status.phase.clone())
-        .unwrap_or_else(|| "Unknown".to_string());
-    for cs in status.container_statuses.as_deref().unwrap_or_default() {
-        let state = cs.state.as_ref();
-        if let Some(r) = state
-            .and_then(|s| s.waiting.as_ref())
-            .and_then(|w| w.reason.clone())
-        {
-            reason = r;
-        } else if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
-            reason = t
-                .reason
-                .clone()
-                .unwrap_or_else(|| format!("ExitCode:{}", t.exit_code));
-        }
-    }
-    reason
-}
-
 /// Per-pod CPU/memory, keyed by (namespace, pod name).
 pub async fn pod_stats(
     docker: Arc<DockerManager>,
@@ -393,7 +330,7 @@ pub async fn ingress(
         .await
         .context("Timed out listing ingresses")??;
     let health = if check_health {
-        let checks = IngressHealthChecker::check_endpoints(&entries);
+        let checks = IngressHealthChecker::check_endpoints(&entries, config.http_port);
         Some(
             tokio::time::timeout(timeout, checks)
                 .await
@@ -816,14 +753,16 @@ pub async fn update_hosts(
         HostsUpdateResult::WrittenDirectly { count } => Ok(HostsOutcome::Written(count)),
         HostsUpdateResult::ReadOnly { advice } => Ok(HostsOutcome::ReadOnly(advice)),
         HostsUpdateResult::NeedsSudo { content, count, .. } => {
+            // One question at a time, and each about the file as the one
+            // before it left it
+            static ASKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+            let _asking = ASKING.lock().await;
             let _ = tx.send(OutputLine::info(ASKING_FOR_ROOT)).await;
-            write_hosts_privileged(&content).await?;
+            write_hosts_privileged(&content.content().await?).await?;
             Ok(HostsOutcome::WrittenPrivileged(count))
         }
     }
 }
-
-const HOSTS_PATH: &str = "/etc/hosts";
 
 /// Write /etc/hosts as root. Whatever root reads must not pass through a
 /// path another local user could create or swap beforehand.
@@ -834,7 +773,8 @@ async fn write_hosts_privileged(content: &str) -> Result<()> {
 
     // No intermediate file: the content goes to a root `tee` over a pipe.
     let mut child = tokio::process::Command::new("pkexec")
-        .args(["tee", HOSTS_PATH])
+        .arg("tee")
+        .arg(crate::cluster::hosts_file_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -886,9 +826,13 @@ async fn write_hosts_privileged(content: &str) -> Result<()> {
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
+        let target = crate::cluster::hosts_file_path()
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         let script = format!(
-            "do shell script \"cp \" & quoted form of \"{}\" & \" {}\" with administrator privileges",
-            quoted, HOSTS_PATH
+            "do shell script \"cp \" & quoted form of \"{}\" & \" \" & quoted form of \"{}\" with administrator privileges",
+            quoted, target
         );
         let status = tokio::process::Command::new("osascript")
             .args(["-e", &script])

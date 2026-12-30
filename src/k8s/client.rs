@@ -11,6 +11,85 @@ use std::path::Path;
 use super::jiff_to_chrono;
 use crate::config::expand_home;
 
+/// An error from the cluster, as one line for a person.
+///
+/// The API server's refusals come with a message of their own; the client
+/// library prints the whole response structure after it.
+pub fn error_text(error: &anyhow::Error) -> String {
+    let refusal = error.chain().find_map(|cause| match cause.downcast_ref() {
+        Some(kube::Error::Api(status)) => Some(status),
+        _ => None,
+    });
+    match refusal {
+        Some(status) if !status.message.is_empty() => status.message.clone(),
+        Some(status) => format!("the API server answered {} {}", status.code, status.reason),
+        None => format!("{:#}", error),
+    }
+}
+
+/// The status kubectl prints: a stuck container's reason wins over the phase,
+/// since "Running" says nothing about a container in CrashLoopBackOff.
+pub fn pod_status(pod: &Pod) -> String {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return "Terminating".to_string();
+    }
+    let Some(status) = pod.status.as_ref() else {
+        return "Unknown".to_string();
+    };
+
+    let init_total = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.init_containers.as_ref())
+        .map(Vec::len)
+        .unwrap_or(0);
+    for (i, cs) in status
+        .init_container_statuses
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+    {
+        let state = cs.state.as_ref();
+        if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
+            if t.exit_code == 0 {
+                continue;
+            }
+            return format!(
+                "Init:{}",
+                t.reason.clone().unwrap_or_else(|| "Error".into())
+            );
+        }
+        if let Some(w) = state.and_then(|s| s.waiting.as_ref()) {
+            if let Some(reason) = w.reason.as_ref().filter(|r| *r != "PodInitializing") {
+                return format!("Init:{}", reason);
+            }
+        }
+        return format!("Init:{}/{}", i, init_total);
+    }
+
+    let mut reason = status
+        .reason
+        .clone()
+        .or_else(|| status.phase.clone())
+        .unwrap_or_else(|| "Unknown".to_string());
+    for cs in status.container_statuses.as_deref().unwrap_or_default() {
+        let state = cs.state.as_ref();
+        if let Some(r) = state
+            .and_then(|s| s.waiting.as_ref())
+            .and_then(|w| w.reason.clone())
+        {
+            reason = r;
+        } else if let Some(t) = state.and_then(|s| s.terminated.as_ref()) {
+            reason = t
+                .reason
+                .clone()
+                .unwrap_or_else(|| format!("ExitCode:{}", t.exit_code));
+        }
+    }
+    reason
+}
+
 /// Pod information
 #[derive(Debug, Clone)]
 pub struct PodInfo {
@@ -162,13 +241,9 @@ impl K8sClient {
             .items
             .into_iter()
             .map(|pod| {
+                let status = pod_status(&pod);
                 let name = pod.metadata.name.unwrap_or_default();
                 let namespace = pod.metadata.namespace.unwrap_or_default();
-                let status = pod
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.phase.clone())
-                    .unwrap_or_else(|| "Unknown".to_string());
                 let ready = pod
                     .status
                     .as_ref()
@@ -595,8 +670,35 @@ fn parse_k8s_quantity(quantity: &str) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{cluster_client_config, K8sClient};
+    use super::{cluster_client_config, error_text, pod_status, K8sClient};
     use k8s_openapi::api::core::v1::{Pod, PodSpec, PodStatus};
+
+    #[test]
+    fn a_refusal_of_the_api_server_is_told_in_its_own_words() {
+        let status =
+            kube::core::Status::failure("pods \"web\" not found", "NotFound").with_code(404);
+        let error = anyhow::Error::new(kube::Error::Api(Box::new(status))).context("no logs");
+        assert_eq!(error_text(&error), "pods \"web\" not found");
+
+        let other = anyhow::anyhow!("connection refused").context("no logs");
+        assert_eq!(error_text(&other), "no logs: connection refused");
+    }
+
+    #[test]
+    fn a_pod_being_deleted_is_terminating_whatever_its_phase() {
+        let mut pod = Pod {
+            status: Some(PodStatus {
+                phase: Some("Running".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(pod_status(&pod), "Running");
+        pod.metadata.deletion_timestamp = Some(
+            k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(Default::default()),
+        );
+        assert_eq!(pod_status(&pod), "Terminating");
+    }
 
     /// Neither a proxy k3dev could not use nor one it could not even parse
     #[tokio::test]

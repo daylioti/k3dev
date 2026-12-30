@@ -154,6 +154,19 @@ fn stats_cells(s: &Stats) -> [String; 10] {
     ]
 }
 
+/// The least the name column is given: the other columns do not shrink, and
+/// in a window that is not wide they would leave the name none
+const NAME_MIN_WIDTH: f32 = 180.;
+
+/// The width a row needs for its name and every column: narrower than that,
+/// the table scrolls sideways
+fn table_min_width() -> f32 {
+    const GAP: f32 = 8.;
+    const PADDING: f32 = 12.;
+    let columns: f32 = COLUMNS.iter().map(|(_, width)| width + GAP).sum();
+    NAME_MIN_WIDTH + columns + 2. * PADDING
+}
+
 fn table_row(name: Div, cells: Vec<Div>) -> Div {
     div()
         .flex()
@@ -161,9 +174,10 @@ fn table_row(name: Div, cells: Vec<Div>) -> Div {
         .gap_2()
         .px_3()
         .py_1()
+        .min_w(px(table_min_width()))
         .border_b_1()
         .border_color(theme::border())
-        .child(name.flex_1().min_w_0().truncate())
+        .child(name.flex_1().min_w(px(NAME_MIN_WIDTH)).truncate())
         .children(
             cells
                 .into_iter()
@@ -630,8 +644,10 @@ impl Workspace {
             )
         });
         let table = div()
+            .id("recording-workloads")
             .flex()
             .flex_col()
+            .overflow_x_scroll()
             .rounded_md()
             .border_1()
             .border_color(theme::border())

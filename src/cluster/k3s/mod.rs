@@ -55,6 +55,10 @@ pub struct K3sManager {
     pub(crate) kube_ops: KubeOps,
 }
 
+/// In the container, where the `on_cluster_available` hooks leave word that
+/// they went through
+const HOOKS_DONE_MARKER: &str = "/var/lib/k3dev-cluster-available-hooks-done";
+
 impl K3sManager {
     /// Rancher data directory inside container
     pub(crate) const RANCHER_DATA_PATH: &'static str = "/var/lib/rancher/k3s";
@@ -316,6 +320,56 @@ impl K3sManager {
     }
 
     /// Start the k3s cluster (create if not exists)
+    /// Run the `on_cluster_available` hooks, and note in the container that
+    /// they went through. The note goes with the container: a new one, and
+    /// one whose hooks failed, has none.
+    pub(super) async fn run_cluster_available_hooks(
+        &self,
+        output_tx: &mpsc::Sender<OutputLine>,
+    ) -> Result<()> {
+        if self.config.hooks.on_cluster_available.is_empty() {
+            return Ok(());
+        }
+        let container = &self.config.container_name;
+        let _ = self
+            .docker
+            .exec_in_container(container, &["rm", "-f", HOOKS_DONE_MARKER])
+            .await;
+        HookExecutor::new(
+            self.config.hooks.clone(),
+            self.config.pinned_kubeconfig(),
+            self.config.context_name(),
+        )
+        .execute_hooks(HookEvent::OnClusterAvailable, output_tx.clone())
+        .await?;
+        let _ = self
+            .docker
+            .exec_in_container(container, &["touch", HOOKS_DONE_MARKER])
+            .await;
+        Ok(())
+    }
+
+    /// Whether there is nothing left to run of the `on_cluster_available`
+    /// hooks in the running container. Unknown counts as done: the hooks ran
+    /// when the container was started, and running them twice is the surprise.
+    async fn cluster_available_hooks_done(&self) -> bool {
+        if self.config.hooks.on_cluster_available.is_empty() {
+            return true;
+        }
+        let check = format!(
+            "test -e {0} && echo done || echo pending",
+            HOOKS_DONE_MARKER
+        );
+        match self
+            .docker
+            .exec_in_container(&self.config.container_name, &["sh", "-c", &check])
+            .await
+        {
+            Ok(answer) => answer.trim() != "pending",
+            Err(_) => true,
+        }
+    }
+
     pub async fn start(&mut self, output_tx: mpsc::Sender<OutputLine>) -> Result<StartOutcome> {
         tracing::info!(
             container_name = %self.config.container_name,
@@ -354,6 +408,11 @@ impl K3sManager {
             // Hooks do not run without it
             if self.config.pinned_kubeconfig().is_none() {
                 self.setup_kubeconfig().await?;
+            }
+            // A start that failed in these hooks left the cluster running:
+            // this is the start that is meant to get past them.
+            if !self.cluster_available_hooks_done().await {
+                self.run_cluster_available_hooks(&output_tx).await?;
             }
             return Ok(StartOutcome::AlreadyRunning);
         }
@@ -472,17 +531,7 @@ impl K3sManager {
                     .await;
             }
 
-            // Execute on_cluster_available hooks
-            if self.config.hooks.has_hooks() {
-                let hook_executor = HookExecutor::new(
-                    self.config.hooks.clone(),
-                    self.config.pinned_kubeconfig(),
-                    self.config.context_name(),
-                );
-                hook_executor
-                    .execute_hooks(HookEvent::OnClusterAvailable, output_tx.clone())
-                    .await?;
-            }
+            self.run_cluster_available_hooks(&output_tx).await?;
 
             return Ok(StartOutcome::StartedExisting);
         }
@@ -829,17 +878,7 @@ impl K3sManager {
         // Wait for cluster to be fully ready
         self.wait_for_cluster_ready(output_tx).await?;
 
-        // Execute on_cluster_available hooks
-        if self.config.hooks.has_hooks() {
-            let hook_executor = HookExecutor::new(
-                self.config.hooks.clone(),
-                self.config.pinned_kubeconfig(),
-                self.config.context_name(),
-            );
-            hook_executor
-                .execute_hooks(HookEvent::OnClusterAvailable, output_tx.clone())
-                .await?;
-        }
+        self.run_cluster_available_hooks(output_tx).await?;
 
         let _ = output_tx
             .send(OutputLine::success("K3s cluster is ready!"))
@@ -1190,27 +1229,35 @@ impl K3sManager {
         pv_volume_result?;
         kubeconfig_result?;
 
-        crate::cluster::registry::release_index(&self.config.cluster_name);
+        // A snapshot holds the addresses that follow from the cluster's index,
+        // and is only used by a cluster with the same ones. So the index stays
+        // reserved for as long as a snapshot is kept: given to another cluster
+        // in the meantime, this one would come back with a new index, find no
+        // snapshot that matches, and delete the kept one as outdated.
+        let kept = if delete_snapshots {
+            Vec::new()
+        } else {
+            self.docker
+                .list_images_by_pattern(&self.config.snapshot_prefix(), &self.config.cluster_name)
+                .await
+                .unwrap_or_default()
+        };
+        if kept.is_empty() {
+            crate::cluster::registry::release_index(&self.config.cluster_name);
+        }
         snapshot_result?;
 
         let _ = output_tx
             .send(OutputLine::success("K3s cluster deleted"))
             .await;
 
-        if !delete_snapshots {
-            let kept = self
-                .docker
-                .list_images_by_pattern(&self.config.snapshot_prefix(), &self.config.cluster_name)
-                .await
-                .unwrap_or_default();
-            if !kept.is_empty() {
-                let _ = output_tx
-                    .send(OutputLine::info(format!(
-                        "{} snapshot image(s) kept - the next start restores cluster state from them",
-                        kept.len()
-                    )))
-                    .await;
-            }
+        if !kept.is_empty() {
+            let _ = output_tx
+                .send(OutputLine::info(format!(
+                    "{} snapshot image(s) kept - the next start restores cluster state from them",
+                    kept.len()
+                )))
+                .await;
         }
 
         Ok(())
@@ -1471,7 +1518,8 @@ impl K3sManager {
         }
 
         // Nodes
-        let _ = output_tx.send(OutputLine::info("\n=== Nodes ===")).await;
+        let _ = output_tx.send(OutputLine::info("")).await;
+        let _ = output_tx.send(OutputLine::info("=== Nodes ===")).await;
         let _ = output_tx
             .send(OutputLine::info(format!(
                 "{:<20} {:<10} {:<15} {:<15} {}",
@@ -1487,9 +1535,8 @@ impl K3sManager {
         }
 
         // Namespaces
-        let _ = output_tx
-            .send(OutputLine::info("\n=== Namespaces ==="))
-            .await;
+        let _ = output_tx.send(OutputLine::info("")).await;
+        let _ = output_tx.send(OutputLine::info("=== Namespaces ===")).await;
         if let Ok(namespaces) = self.kube_ops.list_namespaces().await {
             for ns in namespaces {
                 let _ = output_tx.send(OutputLine::info(format!("  {}", ns))).await;
@@ -1497,8 +1544,9 @@ impl K3sManager {
         }
 
         // System pods
+        let _ = output_tx.send(OutputLine::info("")).await;
         let _ = output_tx
-            .send(OutputLine::info("\n=== System Pods ==="))
+            .send(OutputLine::info("=== System Pods ==="))
             .await;
         let _ = output_tx
             .send(OutputLine::info(format!(

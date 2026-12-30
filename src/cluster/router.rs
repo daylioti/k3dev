@@ -49,8 +49,14 @@ impl RouterManager {
         Self::dynamic_dir().join(format!("{}.yml", cluster_name))
     }
 
-    /// Cluster names that currently have a dynamic config file
-    async fn configured_clusters() -> Vec<String> {
+    /// Cluster names that currently have a dynamic config file, as far as
+    /// they are clusters of the daemon `docker` talks to.
+    ///
+    /// The state directory is one for every daemon this user works with, and
+    /// each daemon has a router of its own. A cluster of another daemon is not
+    /// running on this one, and is not stale for that.
+    async fn configured_clusters(docker: &DockerManager) -> Vec<String> {
+        let daemon = docker.daemon_id().await;
         let mut clusters = Vec::new();
         let Ok(mut entries) = fs::read_dir(Self::dynamic_dir()).await else {
             return clusters;
@@ -61,7 +67,11 @@ impl RouterManager {
             if path.extension().and_then(|e| e.to_str()) != Some("yml") {
                 continue;
             }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let content = fs::read_to_string(&path).await.unwrap_or_default();
+            if is_of_daemon(&content, daemon.as_deref()) {
                 clusters.push(stem.to_string());
             }
         }
@@ -82,12 +92,17 @@ impl RouterManager {
             .with_context(|| format!("Failed to create router config dir {}", dir.display()))?;
 
         let path = Self::config_path(&config.cluster_name);
-        fs::write(&path, dynamic_config_yaml(config))
-            .await
-            .with_context(|| format!("Failed to write router config {}", path.display()))?;
+        let daemon = docker.daemon_id().await;
+        fs::write(
+            &path,
+            with_daemon(daemon.as_deref(), &dynamic_config_yaml(config)),
+        )
+        .await
+        .with_context(|| format!("Failed to write router config {}", path.display()))?;
 
         if self.ensure_container(docker, config, output_tx).await? {
             Self::push_all(docker).await?;
+            Self::attach_all(docker).await;
         } else {
             Self::push_config(docker, &config.cluster_name).await?;
         }
@@ -174,7 +189,7 @@ impl RouterManager {
             .context("Failed to list the router's config")?;
         // Read after the listing: a cluster another process has just added to
         // the router is among them, since its file here is written first
-        let configured = Self::configured_clusters().await;
+        let configured = Self::configured_clusters(docker).await;
 
         for cluster in present
             .lines()
@@ -188,6 +203,35 @@ impl RouterManager {
             Self::push_config(docker, cluster).await?;
         }
         Ok(())
+    }
+
+    /// Attach a router that has just come up to the network of every cluster
+    /// it has a config for. A router that was only stopped has kept them; one
+    /// created anew, in place of a router that could not go on, has none.
+    async fn attach_all(docker: &DockerManager) {
+        for cluster in Self::configured_clusters(docker).await {
+            let network = format!("{}-net", cluster);
+            // Not there for a cluster that is stopped, or one starting right
+            // now, which attaches the router itself
+            if let Err(e) = docker.connect_network(&network, ROUTER_CONTAINER).await {
+                tracing::debug!("Router not attached to {}: {:#}", network, e);
+            }
+        }
+    }
+
+    /// Whether the existing router was created on a network that is gone.
+    ///
+    /// Docker looks that network up whenever such a container is started or
+    /// attached to another network, and refuses both without it. Routers from
+    /// before this check were created on the network of the cluster that
+    /// started first, which goes away with that cluster.
+    async fn lost_home_network(docker: &DockerManager) -> bool {
+        match docker.inspect_network_mode(ROUTER_CONTAINER).await {
+            Ok(Some(mode)) if !is_builtin_network_mode(&mode) => {
+                !docker.network_exists(&mode).await
+            }
+            _ => false,
+        }
     }
 
     /// Delete a cluster's config file inside the running router
@@ -207,7 +251,20 @@ impl RouterManager {
         config: &ClusterConfig,
         output_tx: &mpsc::Sender<OutputLine>,
     ) -> Result<bool> {
-        if docker.container_exists(ROUTER_CONTAINER).await {
+        let mut exists = docker.container_exists(ROUTER_CONTAINER).await;
+        if exists && Self::lost_home_network(docker).await {
+            let _ = output_tx
+                .send(OutputLine::info(
+                    "Recreating the shared router: the network it was created on is gone",
+                ))
+                .await;
+            docker
+                .remove_container(ROUTER_CONTAINER, true)
+                .await
+                .context("Failed to remove the router container")?;
+            exists = false;
+        }
+        if exists {
             let stopped = !docker.container_running(ROUTER_CONTAINER).await;
             if stopped {
                 let _ = output_tx
@@ -257,7 +314,11 @@ impl RouterManager {
             ],
             volumes: Vec::new(),
             env: Vec::new(),
-            network: Some(config.network_name.clone()),
+            // Docker's default network, which is always there. The network of
+            // the cluster that happens to start first would not do: Docker
+            // refuses to start the container, or attach it to another network,
+            // once the one it was created on is removed.
+            network: None,
             cgroupns_host: false,
             pid_host: false,
             entrypoint: Some(String::new()),
@@ -356,9 +417,17 @@ impl RouterManager {
         docker: &DockerManager,
         output_tx: &mpsc::Sender<OutputLine>,
     ) -> Result<()> {
-        let running = docker.list_cluster_servers().await;
+        // Not knowing which clusters run is not the same as none running:
+        // every route would go, and the router with them.
+        let running = match docker.running_cluster_servers().await {
+            Ok(running) => running,
+            Err(e) => {
+                tracing::warn!("Router state left as it is: {:#}", e);
+                return Ok(());
+            }
+        };
 
-        for cluster in Self::configured_clusters().await {
+        for cluster in Self::configured_clusters(docker).await {
             if running.contains(&cluster) {
                 continue;
             }
@@ -402,7 +471,7 @@ impl RouterManager {
 
     /// Tear the router down once no cluster routes remain
     async fn remove_if_idle(&self, docker: &DockerManager, output_tx: &mpsc::Sender<OutputLine>) {
-        if !Self::configured_clusters().await.is_empty() {
+        if !Self::configured_clusters(docker).await.is_empty() {
             return;
         }
         if !docker.container_exists(ROUTER_CONTAINER).await {
@@ -742,6 +811,11 @@ fn join_ports(ports: &[u16]) -> String {
 }
 
 /// Docker's 409: the container name is already taken
+/// Network modes that name no network a cluster could take away with it
+fn is_builtin_network_mode(mode: &str) -> bool {
+    matches!(mode, "" | "default" | "bridge" | "host" | "none") || mode.starts_with("container:")
+}
+
 fn is_name_conflict(err: &anyhow::Error) -> bool {
     matches!(
         err.downcast_ref::<bollard::errors::Error>(),
@@ -752,9 +826,58 @@ fn is_name_conflict(err: &anyhow::Error) -> bool {
     )
 }
 
+/// Marks a config file with the Docker daemon its cluster runs on
+const DAEMON_MARK: &str = "# k3dev-docker-daemon: ";
+
+/// `yaml` as a config file of a cluster of `daemon`
+fn with_daemon(daemon: Option<&str>, yaml: &str) -> String {
+    match daemon {
+        Some(daemon) => format!("{}{}\n{}", DAEMON_MARK, daemon, yaml),
+        None => yaml.to_string(),
+    }
+}
+
+/// Whether a config file is of a cluster of `daemon`. One that does not say,
+/// written before files did, counts as such; so does every file while the
+/// daemon does not say which one it is.
+fn is_of_daemon(content: &str, daemon: Option<&str>) -> bool {
+    let marked = content
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix(DAEMON_MARK));
+    match (marked, daemon) {
+        (Some(marked), Some(daemon)) => marked.trim() == daemon,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_config_file_belongs_to_the_daemon_it_names() {
+        let ours = with_daemon(Some("AAAA"), "http: {}\n");
+        assert!(ours.ends_with("http: {}\n"));
+        assert!(is_of_daemon(&ours, Some("AAAA")));
+        assert!(!is_of_daemon(&ours, Some("BBBB")));
+        // Nothing to go by on one side or the other
+        assert!(is_of_daemon(&ours, None));
+        assert!(is_of_daemon("http: {}\n", Some("AAAA")));
+        assert_eq!(with_daemon(None, "http: {}\n"), "http: {}\n");
+    }
+
+    /// The router is recreated when the network it was created on is gone;
+    /// only a network a cluster owns can go
+    #[test]
+    fn only_a_named_network_can_be_lost() {
+        for mode in ["", "default", "bridge", "host", "none", "container:abc"] {
+            assert!(is_builtin_network_mode(mode), "{}", mode);
+        }
+        for mode in ["one-net", "bridge2", "k3dev-net"] {
+            assert!(!is_builtin_network_mode(mode), "{}", mode);
+        }
+    }
 
     fn docker_error(status_code: u16) -> anyhow::Error {
         anyhow::Error::new(bollard::errors::Error::DockerResponseServerError {
