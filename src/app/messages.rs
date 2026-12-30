@@ -945,11 +945,7 @@ mod tests {
     #[tokio::test]
     async fn an_image_arch_check_without_an_answer_is_repeated_after_a_pause() {
         let _guard = crate::tty::test_guard().await;
-        let config =
-            std::env::temp_dir().join(format!("k3dev-arch-test-{}.yml", std::process::id()));
-        std::fs::write(&config, "infrastructure:\n  cluster_name: arch-test\n").unwrap();
-        let mut app = App::new(config.to_str()).await.unwrap();
-        let _ = std::fs::remove_file(&config);
+        let mut app = open_app("arch-test").await;
         crate::tty::detach();
 
         app.running_pods_cache = vec![ContainerStats {
