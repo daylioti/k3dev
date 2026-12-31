@@ -248,12 +248,12 @@ impl ClusterManager {
 
         // Spawn background task for Traefik deployment and post-deployment tasks
         self.services.deployment = Some(tokio::spawn(async move {
-            // Deploy Traefik
-            if let Err(e) = traefik_manager
-                .deploy(tx.clone())
-                .await
-                .context("Traefik deployment failed")
-            {
+            // Deploy Traefik. The cluster's DNS comes up in that time too
+            let (deployed, _) = tokio::join!(
+                traefik_manager.deploy(tx.clone()),
+                k3s::wait_for_dns(&config, &tx)
+            );
+            if let Err(e) = deployed.context("Traefik deployment failed") {
                 let _ = tx.send(OutputLine::error(format!("{:#}", e))).await;
                 return Err(e);
             }
