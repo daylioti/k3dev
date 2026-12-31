@@ -623,12 +623,16 @@ fn path_in_container(cluster: &str) -> String {
 /// The router starts without any config and gets it right after, and Traefik
 /// holds a config change back for its throttle duration when one was applied
 /// just before; by default that is long enough to notice on every new router.
+///
+/// By default Traefik also asks its vendor for newer versions. Nothing acts on
+/// the answer: the router runs the image that is configured.
 fn router_command() -> Vec<String> {
     vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
         format!(
-            "mkdir -p {dir} && exec traefik --providers.file.directory={dir} \
+            "mkdir -p {dir} && exec traefik --global.checknewversion=false \
+             --providers.file.directory={dir} \
              --providers.file.watch=true --providers.providersThrottleDuration=100ms \
              --entrypoints.web.address=:{ENTRYPOINT_HTTP} \
              --entrypoints.websecure.address=:{ENTRYPOINT_HTTPS}",

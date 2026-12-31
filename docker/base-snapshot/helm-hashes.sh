@@ -32,8 +32,9 @@ docker rm -fv "$NAME" >/dev/null 2>&1 || true
 docker create --name "$NAME" --entrypoint /bin/k3s "rancher/k3s:$VERSION" server \
     --disable-agent \
     --cluster-cidr="$PODS" --service-cidr="$SERVICES" --cluster-dns="$DNS" \
-    --disable=metrics-server --disable=servicelb --disable-cloud-controller \
-    --disable-network-policy --flannel-backend=none >/dev/null
+    --disable=metrics-server --disable=servicelb --disable=runtimes \
+    --disable=gateway-api-crd --disable-cloud-controller --disable-network-policy \
+    --flannel-backend=none >/dev/null
 # The directories come along, as the image has none of them yet
 staging="$(mktemp -d)"
 mkdir -p "$staging/k3s/server/db"

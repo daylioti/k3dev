@@ -305,6 +305,31 @@ injects the helpers into the running container at startup (the previous behavior
 Only the tags published to the chosen repo are available — the k3dev image is built
 for the latest patch of the newest four k3s minor lines.
 
+## What the cluster leaves out
+
+A k3dev cluster is one local node whose pods run through Docker. It runs without
+the parts of k3s that such a node can't use or rarely needs:
+
+| Left out | When a workload needs it |
+| --- | --- |
+| metrics-server | There is no metrics API. Install metrics-server for `kubectl top` and for HorizontalPodAutoscalers on CPU or memory. k3dev's own stats don't need it. |
+| ServiceLB | A `LoadBalancer` Service gets no address. Use an Ingress, or a NodePort published with `additional_ports`. |
+| Cloud controller manager | There is no cloud to manage; nothing to install. |
+| Network policy controller | NetworkPolicy objects are accepted but not enforced. |
+| RuntimeClasses for containerd runtimes | Pods run through Docker, not containerd. Leave `runtimeClassName` out of the pod. |
+| Gateway API | Nothing in the cluster implements it: Traefik's provider for it is off. Install a controller that does, and the CRDs if the cluster doesn't have them (see below). |
+
+Whether the Gateway API CRDs are there depends on the k3s version. Where k3s packages
+them as a component of their own, k3dev turns that off, and applying an `HTTPRoute`
+fails with `no matches for kind`. Where they are part of the Traefik CRD chart that
+k3s bundles, they are still installed, and an `HTTPRoute` is accepted but does nothing
+without a controller.
+
+What is left out is set when a cluster is created. An existing cluster keeps what it
+was created with until you run `k3dev destroy`, then `k3dev start`.
+
+The in-cluster Traefik and the shared router don't check for new Traefik versions.
+
 ## Command target types
 
 - **`host`** — runs in your local shell; use `workdir` to set the directory. Like hooks, it gets `KUBECONFIG` (the cluster's pinned kubeconfig) and `K3DEV_CONTEXT`, so a bare `kubectl` reaches this cluster whatever your `current-context` is. The same applies to host-target info blocks and `visible:` checks.

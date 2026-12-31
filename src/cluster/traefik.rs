@@ -162,6 +162,12 @@ impl TraefikManager {
         // Nothing here may depend on the cluster. The k3s image ships with this
         // chart installed (see docker/base-snapshot), and any difference makes
         // k3s run the Helm install again.
+        //
+        // The chart takes the Service's type from its `spec` and ignores a
+        // `service.type`. Its default is a LoadBalancer, which would wait for
+        // an address forever: ServiceLB is disabled.
+        //
+        // No check for new Traefik versions: the version comes with k3s.
         let helm_chart_config = format!(
             r#"apiVersion: helm.cattle.io/v1
 kind: HelmChartConfig
@@ -170,13 +176,16 @@ metadata:
   namespace: kube-system
 spec:
   valuesContent: |-
+    global:
+      checkNewVersion: false
     ports:
       web:
         nodePort: {http_port}
       websecure:
         nodePort: {https_port}
     service:
-      type: NodePort
+      spec:
+        type: NodePort
     tlsStore:
       default:
         defaultCertificate:
