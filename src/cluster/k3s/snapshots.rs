@@ -76,9 +76,10 @@ impl K3sManager {
         hasher.update(config.cluster_cidr().as_bytes());
         hasher.update(config.service_cidr().as_bytes());
         hasher.update(config.cluster_dns().as_bytes());
-        hasher.update(b"--docker");
-        hasher.update(b"--disable=metrics-server");
-        hasher.update(b"--disable=servicelb");
+        // k3s installs and uninstalls its components by these flags, so a
+        // snapshot only fits the ones it was made with. The CRI proxy's
+        // endpoint does not change what a snapshot holds: always without it.
+        hasher.update(Self::k3s_server_args(config, docker_root, false).as_bytes());
         // A snapshot carries the pods, and so the network, it was created with
         hasher.update(crate::cluster::network::prologue(config).as_bytes());
         let result = hasher.finalize();

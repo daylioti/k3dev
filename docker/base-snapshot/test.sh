@@ -77,7 +77,11 @@ for index in 0 7; do
     sleep 10
     [ -z "$(kc get events -o name --field-selector reason=ApplyJob)" ] ||
         fail "k3s installed the charts again"
-    [ -z "$(kc get pods -o name | grep helm-install || true)" ] || fail "a Helm install ran"
+    [ -z "$(kc get pods -o name | grep -E 'helm-(install|delete)-' || true)" ] ||
+        fail "a Helm install or uninstall ran"
+    # k3s removes the pod of a finished uninstall, its events stay
+    [ -z "$(kc get events -o name | grep helm-delete- || true)" ] || fail "a Helm uninstall ran"
+    [ -z "$(kc get runtimeclasses -o name)" ] || fail "the cluster has RuntimeClasses"
 done
 
 for file in server/token server/tls/server-ca.key server/tls/client-ca.key server/tls/service.key; do

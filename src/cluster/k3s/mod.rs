@@ -181,6 +181,8 @@ impl K3sManager {
              --node-name={node} \
              --disable=metrics-server \
              --disable=servicelb \
+             --disable=runtimes \
+             --disable=gateway-api-crd \
              --disable-cloud-controller \
              --disable-network-policy \
              --flannel-backend=none \
@@ -688,6 +690,11 @@ impl K3sManager {
         // K3s server command
         // Note: metrics-server is disabled because we use Docker API for metrics
         // servicelb is disabled as it's rarely needed for local development
+        // runtimes is disabled because its RuntimeClasses name containerd runtimes,
+        // and pods run through Docker
+        // gateway-api-crd is disabled because nothing in the cluster implements
+        // Gateway API, and the API server pays for every CRD it serves. A k3s
+        // without this component ignores the flag
         // Traefik is enabled (K3s built-in) and configured via HelmChartConfig CRD
         // Optimized flags to disable unnecessary components for faster startup
         //
@@ -1747,5 +1754,25 @@ mod tests {
             "const VERSION: &str = \"{}\";",
             K3sManager::CRIPROXY_VERSION
         )));
+    }
+
+    #[test]
+    fn helm_hashes_script_disables_what_the_cluster_does() {
+        // Its server has to create install Jobs for the same charts as a
+        // cluster, or the base snapshot gets no hashes, or wrong ones.
+        let script = include_str!("../../../docker/base-snapshot/helm-hashes.sh");
+        let args = K3sManager::k3s_server_args(&named("alpha"), "/var/lib/docker", true);
+        let disabled: Vec<&str> = args
+            .split_whitespace()
+            .filter(|arg| arg.starts_with("--disable") || arg.starts_with("--flannel-backend"))
+            .collect();
+
+        assert!(!disabled.is_empty());
+        for flag in disabled {
+            assert!(
+                script.split_whitespace().any(|word| word == flag),
+                "helm-hashes.sh does not pass {flag}"
+            );
+        }
     }
 }
