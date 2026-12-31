@@ -18,7 +18,7 @@ mod setup;
 mod snapshots;
 mod status;
 
-pub(crate) use setup::{ensure_agent, ensure_net};
+pub(crate) use setup::{ensure_agent, ensure_net, wait_for_dns};
 pub use status::ClusterStatus;
 
 /// Outcome of a cluster start operation

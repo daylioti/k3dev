@@ -18,6 +18,7 @@ use kube::config::Kubeconfig;
 use crate::cluster::docker::DockerManager;
 use crate::cluster::kube_ops::KubeOps;
 use crate::cluster::platform::PlatformInfo;
+use crate::cluster::ClusterConfig;
 use crate::ui::components::OutputLine;
 
 #[cfg(target_arch = "x86_64")]
@@ -431,6 +432,60 @@ impl K3sManager {
 
         Ok(())
     }
+}
+
+/// Wait until the cluster's DNS answers. A start of a cluster that was there
+/// before waits for nothing else that would tell: CoreDNS can come up after
+/// Traefik, and until then no pod can look up a name.
+///
+/// Asked from the cluster's container at the Service address, the way a pod's
+/// lookups go. After a restart an answer is not all, see
+/// `KubeOps::pod_ready_since`.
+///
+/// No error after the limit: the cluster is up either way.
+pub(crate) async fn wait_for_dns(config: &ClusterConfig, output_tx: &mpsc::Sender<OutputLine>) {
+    const LIMIT: Duration = Duration::from_secs(60);
+    const REPORT_LIMIT: Duration = Duration::from_secs(20);
+
+    let Ok(docker) = DockerManager::from_default_socket() else {
+        return;
+    };
+    let mut kube_ops = KubeOps::for_cluster(config);
+    let node_started = docker.container_started_at(&config.container_name).await;
+    let dns = config.cluster_dns();
+    let lookup = ["nslookup", "kubernetes.default.svc.cluster.local", &dns];
+    let start = std::time::Instant::now();
+    let mut answered: Option<std::time::Instant> = None;
+
+    while start.elapsed() < LIMIT {
+        let answer = docker.exec_status(&config.container_name, &lookup);
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(5), answer).await,
+            Ok(Ok(true))
+        ) {
+            let reported = match (node_started, answered) {
+                // Not held up by what cannot be told, nor for long
+                (None, _) => true,
+                (_, Some(at)) if at.elapsed() >= REPORT_LIMIT => true,
+                (Some(since), _) => kube_ops
+                    .pod_ready_since("kube-system", "k8s-app=kube-dns", since)
+                    .await
+                    .unwrap_or(true),
+            };
+            if reported {
+                return;
+            }
+            answered.get_or_insert_with(std::time::Instant::now);
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    let _ = output_tx
+        .send(OutputLine::warning(format!(
+            "The cluster's DNS did not answer within {}s, continuing...",
+            LIMIT.as_secs()
+        )))
+        .await;
 }
 
 /// Install the embedded k3dev-agent in `container` unless the one there

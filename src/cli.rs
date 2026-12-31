@@ -848,9 +848,15 @@ async fn sync_hosts(
 /// find root's kubeconfig and configuration there instead of the user's.
 pub(crate) async fn write_hosts_with_sudo(pending: &PendingHosts) -> Result<()> {
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
 
     const PROMPT: &str = "Password to update /etc/hosts: ";
+
+    // Where sudo asks nothing for this write, there is no question to wait
+    // for, and `-v` would ask one all the same: it wants a password unless
+    // every rule of the user's does without. `-n` fails instead of asking.
+    if sudo_tee(&["-n"], pending, Stdio::null()).await.is_ok() {
+        return Ok(());
+    }
 
     // The password first, and what to write only once it is there: the file
     // may change for as long as the question stands.
@@ -860,15 +866,28 @@ pub(crate) async fn write_hosts_with_sudo(pending: &PendingHosts) -> Result<()> 
         .await
         .context("Failed to run sudo")?;
     anyhow::ensure!(asked.success(), "sudo did not write /etc/hosts");
-    let content = pending.content().await?;
+    sudo_tee(&["-p", PROMPT], pending, Stdio::inherit()).await
+}
 
-    // No intermediate file that another local user could swap. sudo asks for
-    // the password on the terminal, not on stdin.
+/// `sudo <options> tee <hosts file>`, given what the file has to hold now. No
+/// intermediate file that another local user could swap. sudo asks for the
+/// password on the terminal, not on stdin.
+async fn sudo_tee(
+    options: &[&str],
+    pending: &PendingHosts,
+    stderr: std::process::Stdio,
+) -> Result<()> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let content = pending.content().await?;
     let mut child = tokio::process::Command::new("sudo")
-        .args(["-p", PROMPT, "tee"])
+        .args(options)
+        .arg("tee")
         .arg(hosts_file_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .context("Failed to run sudo")?;
     if let Some(mut stdin) = child.stdin.take() {

@@ -44,6 +44,12 @@ fail() {
     echo "FAIL: $*" >&2
     kc get pods,jobs,svc -o wide >&2 || true
     kc get events >&2 || true
+    # What the API cannot say once a server is gone
+    docker ps -a --filter name=k3dev-base-test- --format '{{.Names}}: {{.Status}}' >&2 || true
+    for server in k3dev-base-test-0-server k3dev-base-test-7-server; do
+        echo "--- $server" >&2
+        docker logs --tail 40 "$server" >&2 || true
+    done
     exit 1
 }
 

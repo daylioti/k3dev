@@ -77,9 +77,13 @@ PY
 )"
 expected="$(wc -l <<< "$releases")"
 
-for _ in $(seq 1 60); do
+# k3s exits when its API server has not got through its start-up checks within a
+# minute, which a machine busy with many of these servers at once can bring
+# about. Started again, it goes on with the datastore it has.
+for _ in $(seq 1 180); do
     jobs="$(job_hashes)"
     [ "$(grep -c . <<< "$jobs")" -eq "$expected" ] && break
+    [ "$(docker inspect -f '{{.State.Running}}' "$NAME")" = true ] || docker start "$NAME" >/dev/null
     sleep 1
 done
 [ "$(grep -c . <<< "$jobs")" -eq "$expected" ] || {

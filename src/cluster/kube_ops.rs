@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use k8s_openapi::api::apps::v1::Deployment;
+use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{Namespace, Node, Pod, Secret, Service};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use k8s_openapi::ByteString;
@@ -196,6 +197,44 @@ impl KubeOps {
             .patch(name, &PatchParams::default(), &Patch::Strategic(&patch))
             .await?;
         Ok(ProbeTiming::Changed)
+    }
+
+    // ==================== Job Operations ====================
+
+    /// The UID of a Job, which tells it from an earlier one of the same name.
+    /// None while there is no such Job.
+    pub async fn job_uid(&mut self, name: &str, namespace: &str) -> Result<Option<String>> {
+        let client = self.client().await?;
+        let jobs: Api<Job> = Api::namespaced(client.clone(), namespace);
+        Ok(jobs.get_opt(name).await?.and_then(|job| job.metadata.uid))
+    }
+
+    /// Wait for a Job of this name to succeed that is not the one with the
+    /// UID `replaced`. Returns whether one did in time.
+    ///
+    /// For a controller that runs a Job again by replacing it: right after
+    /// what made it do so, the Job found is still the one from before.
+    pub async fn wait_for_job_after(
+        &mut self,
+        name: &str,
+        namespace: &str,
+        replaced: Option<&str>,
+        timeout: Duration,
+    ) -> Result<bool> {
+        let client = self.client().await?;
+        let jobs: Api<Job> = Api::namespaced(client.clone(), namespace);
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Ok(Some(job)) = jobs.get_opt(name).await {
+                if succeeded_after(&job, replaced) {
+                    return Ok(true);
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
     }
 
     /// Wait for deployment to have at least one ready replica
@@ -575,8 +614,9 @@ impl KubeOps {
 
     // ==================== Custom Resource Operations ====================
 
-    /// Apply a YAML manifest (for HelmChartConfig, etc.)
-    pub async fn apply_yaml(&mut self, yaml_content: &str) -> Result<()> {
+    /// Apply a YAML manifest (for HelmChartConfig, etc.). Returns whether that
+    /// created the object or changed its spec, going by its generation.
+    pub async fn apply_yaml(&mut self, yaml_content: &str) -> Result<bool> {
         let client = self.client().await?;
 
         // Parse the YAML to get resource info
@@ -628,15 +668,17 @@ impl KubeOps {
             Api::namespaced_with(client.clone(), namespace, &ar)
         };
 
+        let generation = api.get_opt(name).await?.map(|was| was.metadata.generation);
+
         // Try to patch (update) first, create if it doesn't exist
         match api
             .patch(name, &PatchParams::apply("k3dev"), &Patch::Apply(&obj))
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(applied) => Ok(generation != Some(applied.metadata.generation)),
             Err(kube::Error::Api(e)) if e.code == 404 => {
                 api.create(&PostParams::default(), &obj).await?;
-                Ok(())
+                Ok(true)
             }
             Err(e) => Err(e.into()),
         }
@@ -931,6 +973,44 @@ pub struct IngressInfo {
 pub struct IngressRouteInfo {
     pub host: String,
     pub path: String,
+}
+
+/// Whether `job` has succeeded and is not the Job with the UID `replaced`
+fn succeeded_after(job: &Job, replaced: Option<&str>) -> bool {
+    let succeeded = job.status.as_ref().and_then(|status| status.succeeded);
+    succeeded.unwrap_or(0) > 0 && job.metadata.uid.as_deref() != replaced
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+    use k8s_openapi::api::batch::v1::JobStatus;
+
+    fn job(uid: &str, succeeded: Option<i32>) -> Job {
+        Job {
+            metadata: ObjectMeta {
+                uid: Some(uid.to_string()),
+                ..Default::default()
+            },
+            status: Some(JobStatus {
+                succeeded,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// The Job that was there before a change has succeeded long ago, and
+    /// says nothing about the run the change leads to.
+    #[test]
+    fn only_a_job_that_replaced_the_earlier_one_counts() {
+        assert!(!succeeded_after(&job("old", Some(1)), Some("old")));
+        assert!(!succeeded_after(&job("new", None), Some("old")));
+        assert!(!succeeded_after(&job("new", Some(0)), Some("old")));
+        assert!(succeeded_after(&job("new", Some(1)), Some("old")));
+        // There was none before: the first one is the one to wait for
+        assert!(succeeded_after(&job("first", Some(1)), None));
+    }
 }
 
 #[cfg(test)]

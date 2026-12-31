@@ -22,6 +22,9 @@ pub struct TraefikManager {
 /// Selects Traefik's pods
 const TRAEFIK_PODS: &str = "app.kubernetes.io/name=traefik";
 
+/// The Job in which k3s installs and upgrades the Traefik chart
+const CHART_JOB: &str = "helm-install-traefik";
+
 impl TraefikManager {
     pub fn new(config: Arc<ClusterConfig>) -> Self {
         Self {
@@ -191,9 +194,38 @@ spec:
         );
 
         // Apply via kube API
-        self.kube_ops.apply_yaml(&helm_chart_config).await?;
+        let job_before = self.kube_ops.job_uid(CHART_JOB, "kube-system").await;
+        if self.kube_ops.apply_yaml(&helm_chart_config).await? {
+            let _ = output_tx
+                .send(OutputLine::info(
+                    "Waiting for k3s to bring Traefik to this configuration...",
+                ))
+                .await;
+            self.wait_for_chart_upgrade(job_before.ok().flatten()).await;
+        }
 
         Ok(())
+    }
+
+    /// Wait for k3s to upgrade the chart to values that have just changed. It
+    /// runs the chart's Job again a moment after the change, and the upgrade
+    /// puts everything in the Deployment back to what the chart says.
+    ///
+    /// That includes the readiness probe: set before the upgrade, it would be
+    /// undone by it right away, with the pod that had it, and set once more by
+    /// the next start, replacing the pod again.
+    ///
+    /// No error when it takes long: the wait for Traefik comes next.
+    async fn wait_for_chart_upgrade(&mut self, job_before: Option<String>) {
+        const LIMIT: Duration = Duration::from_secs(90);
+
+        let upgraded = self
+            .kube_ops
+            .wait_for_job_after(CHART_JOB, "kube-system", job_before.as_deref(), LIMIT)
+            .await;
+        if !matches!(upgraded, Ok(true)) {
+            tracing::warn!("Traefik chart not upgraded yet: {:?}", upgraded);
+        }
     }
 
     /// Publish the Traefik dashboard on this cluster's domain. Not left to the
@@ -217,7 +249,8 @@ spec:
 "#,
             domain = self.config.traefik_dashboard_domain(),
         );
-        self.kube_ops.apply_yaml(&route).await
+        self.kube_ops.apply_yaml(&route).await?;
+        Ok(())
     }
 
     /// Give Traefik a moment to take up the dashboard route, asked the way a
